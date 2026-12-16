@@ -3111,7 +3111,8 @@ By default, appropriate system directories are searched for installed plugins.
 *trio-crossovers*::
     detect meiotic crossovers in the gametes transmitted from parents to children.
     Uses the phase of the parents when they have a single child in the VCF, and
-    the haplotype sharing of siblings otherwise
+    the haplotype sharing of siblings otherwise. Accepts genetic maps, optionally
+    sex-specific, and reports the inherited haplotype segments
 
 *trio-stats*::
     calculate transmission rate in trio children. The usage and format is similar to

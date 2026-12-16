@@ -884,6 +884,8 @@ run_test(\&test_vcf_plugin,$opts,in=>'trio',out=>'trio.out',cmd=>'+trio-switch-r
 run_test(\&test_vcf_plugin,$opts,in=>'trio-crossovers',out=>'trio-crossovers.1.out',cmd=>'+trio-crossovers',args=>'-- -p {PATH}/trio-crossovers.ped | grep -v bcftools');
 run_test(\&test_vcf_plugin,$opts,in=>'trio-crossovers',out=>'trio-crossovers.2.out',cmd=>'+trio-crossovers',args=>'-- -p {PATH}/trio-crossovers.ped -u | grep -v bcftools');
 run_test(\&test_vcf_plugin,$opts,in=>'trio-crossovers.3',out=>'trio-crossovers.3.out',cmd=>'+trio-crossovers',args=>'-- -p {PATH}/trio-crossovers.3.ped | grep -v bcftools');
+run_test(\&test_vcf_plugin,$opts,in=>'trio-crossovers.3',out=>'trio-crossovers.4.out',cmd=>'+trio-crossovers',args=>'-- -p {PATH}/trio-crossovers.3.ped -m {PATH}/trio-crossovers.map | grep -v bcftools');
+run_test(\&test_vcf_plugin,$opts,in=>'trio-crossovers.3',out=>'trio-crossovers.5.out',cmd=>'+trio-crossovers',args=>'-- -p {PATH}/trio-crossovers.3.ped --map-mother {PATH}/trio-crossovers.map -r 2e-8 | grep -v bcftools');
 run_test(\&test_vcf_plugin,$opts,in=>'trio-stats',out=>'trio-stats.out',cmd=>'+trio-stats',args=>'-a 1 -p {PATH}/trio-stats.ped -d mendel-errors,transmitted | grep -v ^CMD');
 run_test(\&test_vcf_plugin,$opts,in=>'trio-stats',out=>'trio-stats.2.out',cmd=>'+trio-stats',args=>'-p {PATH}/trio-stats.ped -d mendel-errors,transmitted | grep -v ^CMD');
 run_test(\&test_vcf_plugin,$opts,in=>'indel-stats',out=>'smpl-stats.1.out',cmd=>'+smpl-stats',args=>'| grep -v ^CMD');

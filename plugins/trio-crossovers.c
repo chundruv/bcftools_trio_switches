@@ -72,6 +72,8 @@
 #include <getopt.h>
 #include <math.h>
 #include <inttypes.h>
+#include <strings.h>
+#include <unistd.h>
 #include <htslib/hts.h>
 #include <htslib/vcf.h>
 #include <htslib/kstring.h>
@@ -108,6 +110,15 @@ parent_t;
 
 typedef struct
 {
+    char *fname;            // file name template, can contain the string {CHROM}
+    int n, m;
+    hts_pos_t *pos;
+    double *cm;
+}
+gmap_t;
+
+typedef struct
+{
     int n, phased;          // ploidy (0 for missing) and phase
     int a[2];
 }
@@ -126,6 +137,8 @@ typedef struct
     double *score;          // Viterbi work arrays
     uint16_t *src, *bptr, *path;
     int *flip;
+    double *cm;             // genetic position of the sites
+    gmap_t gmap[2];         // genetic map for transmissions from mothers [0] and fathers [1]
     size_t mbptr;
     int mpath;
 }
@@ -160,16 +173,26 @@ const char *usage(void)
         "Plugin options:\n"
         "   -e, --error-rate FLOAT    Probability that a transmitted allele is determined\n"
         "                               incorrectly at a site [1e-2]\n"
+        "   -m, --genetic-map FILE    Genetic map, either with the three columns \"pos, chr, cM\"\n"
+        "                               (SHAPEIT, THORIN; one file per chromosome) or the four\n"
+        "                               columns \"chr, id, cM, pos\" (PLINK). The string {CHROM}\n"
+        "                               in the file name is replaced with the chromosome name\n"
+        "       --map-father FILE     Sex-specific genetic maps to use instead of -m for the\n"
+        "       --map-mother FILE       paternal and maternal transmissions\n"
         "   -p, --ped FILE            PED file, the columns 2-4 are sample, father, mother.\n"
         "                               Parents with children from several partners and duos\n"
         "                               with one parent missing are supported.\n"
-        "   -r, --rec-rate FLOAT      Crossover rate per base pair [1e-8]\n"
+        "   -r, --rec-rate FLOAT      Crossover rate per base pair, used where no genetic map\n"
+        "                               is available [1e-8]\n"
         "   -s, --switch-rate FLOAT   Phase switch error rate per heterozygous site in phased\n"
         "                               parents with two or more children [1e-3]\n"
         "   -u, --unphased            Ignore the phase of the parents\n"
         "\n"
         "Examples:\n"
         "   bcftools +trio-crossovers file.bcf -- -p file.ped\n"
+        "\n"
+        "   # Use genetic maps split by chromosome, such as those distributed with SHAPEIT or THORIN\n"
+        "   bcftools +trio-crossovers file.bcf -- -p file.ped -m maps/{CHROM}.b38.gmap.gz\n"
         "\n"
         "   # Use only well-called biallelic SNVs\n"
         "   bcftools +trio-crossovers -i 'TYPE=\"snp\" && N_ALT=1 && FILTER=\"PASS\"' file.bcf -- -p file.ped\n"
@@ -241,6 +264,124 @@ static void parse_ped(args_t *args, char *fname)
     if ( !args->nparent ) error("No parent-child pairs from %s are present in the VCF\n", fname);
 }
 
+static void gmap_destroy(gmap_t *gmap)
+{
+    free(gmap->fname);
+    free(gmap->pos);
+    free(gmap->cm);
+}
+
+static inline int is_number(const char *str)
+{
+    char *end;
+    strtod(str,&end);
+    return end!=str && !*end;
+}
+
+static inline const char *strip_chr(const char *chr)
+{
+    return strncasecmp(chr,"chr",3) ? chr : chr+3;
+}
+
+// Load the genetic map for a chromosome. If not available, the map is left
+// empty and the constant recombination rate is used instead.
+static void gmap_load(args_t *args, gmap_t *gmap, const char *chr)
+{
+    gmap->n = 0;
+    if ( !gmap->fname ) return;
+
+    kstring_t str = {0,0,0};
+    htsFile *fp = NULL;
+    char *tmpl = strstr(gmap->fname,"{CHROM}");
+    if ( tmpl )
+    {
+        // try also with the "chr" prefix added or removed
+        int i;
+        for (i=0; i<2 && !fp; i++)
+        {
+            str.l = 0;
+            kputsn(gmap->fname, tmpl - gmap->fname, &str);
+            if ( i==0 ) kputs(chr, &str);
+            else if ( !strncasecmp(chr,"chr",3) ) kputs(chr+3, &str);
+            else ksprintf(&str, "chr%s", chr);
+            kputs(tmpl+7, &str);
+            if ( strstr(str.s,"://") || !access(str.s,R_OK) ) fp = hts_open(str.s, "r");
+        }
+        if ( !fp )
+        {
+            fprintf(stderr,"Warning: no genetic map for the chromosome %s (%s), using the rate %g per bp\n", chr,gmap->fname,args->rec_rate);
+            free(str.s);
+            return;
+        }
+    }
+    else
+    {
+        fp = hts_open(gmap->fname, "r");
+        if ( !fp ) error("Could not read: %s\n", gmap->fname);
+    }
+
+    int moff = 0, *off = NULL;
+    while ( hts_getline(fp, KS_SEP_LINE, &str) > 0 )
+    {
+        if ( str.s[0]=='#' ) continue;
+        int ncols = ksplit_core(str.s,0,&moff,&off);
+        if ( !ncols ) continue;
+        char *pos_str, *cm_str;
+        if ( ncols==3 )
+        {
+            if ( !tmpl ) error("The genetic map %s has three columns and is expected to be split by chromosome, with {CHROM} in the file name\n", gmap->fname);
+            pos_str = &str.s[off[0]];
+            cm_str  = &str.s[off[2]];
+        }
+        else if ( ncols==4 )
+        {
+            pos_str = &str.s[off[3]];
+            cm_str  = &str.s[off[2]];
+            if ( is_number(pos_str) && strcmp(strip_chr(chr),strip_chr(&str.s[off[0]])) ) continue;
+        }
+        else error("Could not parse the genetic map, expected three or four columns: %s\n", gmap->fname);
+        if ( !is_number(pos_str) || !is_number(cm_str) )
+        {
+            if ( !gmap->n ) continue;   // header
+            error("Could not parse the genetic map %s: %s %s\n", gmap->fname,pos_str,cm_str);
+        }
+        gmap->n++;
+        hts_expand(hts_pos_t,gmap->n,gmap->m,gmap->pos);
+        gmap->cm = (double*) realloc(gmap->cm, sizeof(double)*gmap->m);
+        if ( !gmap->cm ) error("Out of memory\n");
+        gmap->pos[gmap->n-1] = strtoll(pos_str,NULL,10) - 1;
+        gmap->cm[gmap->n-1]  = strtod(cm_str,NULL);
+        if ( gmap->n>1 && (gmap->pos[gmap->n-1] < gmap->pos[gmap->n-2] || gmap->cm[gmap->n-1] < gmap->cm[gmap->n-2]) )
+            error("The genetic map is not sorted at %s:%s .. %s\n", chr,pos_str,gmap->fname);
+    }
+    free(off);
+    free(str.s);
+    if ( hts_close(fp)!=0 ) error("[%s] Error: close failed .. %s\n", __func__,gmap->fname);
+    if ( gmap->n<2 )
+    {
+        fprintf(stderr,"Warning: no genetic map for the chromosome %s (%s), using the rate %g per bp\n", chr,gmap->fname,args->rec_rate);
+        gmap->n = 0;
+    }
+}
+
+// Genetic position in cM, linearly interpolated. The constant recombination
+// rate is used outside of the map
+static double gmap_pos2cm(args_t *args, gmap_t *gmap, hts_pos_t pos)
+{
+    double cm_per_bp = 100*args->rec_rate;
+    if ( !gmap->n ) return pos*cm_per_bp;
+    if ( pos <= gmap->pos[0] ) return gmap->cm[0] - (gmap->pos[0] - pos)*cm_per_bp;
+    if ( pos >= gmap->pos[gmap->n-1] ) return gmap->cm[gmap->n-1] + (pos - gmap->pos[gmap->n-1])*cm_per_bp;
+    int lo = 0, hi = gmap->n-1;     // pos[lo] < pos <= pos[hi]
+    while ( hi-lo > 1 )
+    {
+        int mid = (lo+hi)/2;
+        if ( gmap->pos[mid] < pos ) lo = mid;
+        else hi = mid;
+    }
+    return gmap->cm[lo] + (gmap->cm[hi] - gmap->cm[lo]) * (pos - gmap->pos[lo]) / (gmap->pos[hi] - gmap->pos[lo]);
+}
+
 static void print_header(args_t *args)
 {
     int i;
@@ -254,8 +395,14 @@ static void print_header(args_t *args)
     printf("#   up to the next crossover or the chromosome end. Crossovers supported by few sites and pairs of nearby\n");
     printf("#   crossovers are likely genotyping artefacts or gene conversions and should be filtered. When the parent\n");
     printf("#   has only one child, phase switch errors in the parent appear as crossovers. When the crossover cannot\n");
-    printf("#   be assigned to one of two siblings, both are listed in the Child column.\n");
-    printf("# CO\t[2]Chrom\t[3]Beg\t[4]End\t[5]Child\t[6]Parent\t[7]Role\t[8]nLeft\t[9]nRight\n");
+    printf("#   be assigned to one of two siblings, both are listed in the Child column. The columns cMLeft and cMRight\n");
+    printf("#   give the genetic length of the flanking segments.\n");
+    printf("# CO\t[2]Chrom\t[3]Beg\t[4]End\t[5]Child\t[6]Parent\t[7]Role\t[8]nLeft\t[9]nRight\t[10]cMLeft\t[11]cMRight\n");
+    printf("# IBD, segment of the parental haplotype inherited by the child, delimited by crossovers. Haplotype is 1 or 2\n");
+    printf("#   for the first or second allele of the phased genotypes of the parent (up to phase switch errors). For\n");
+    printf("#   unphased parents the labels are arbitrary, but siblings with the same label share the haplotype\n");
+    printf("#   identical by descent. The coordinates are the first and last informative site of the segment.\n");
+    printf("# IBD\t[2]Chrom\t[3]Beg\t[4]End\t[5]Child\t[6]Parent\t[7]Role\t[8]Haplotype\t[9]nSites\t[10]cM\n");
     printf("# SW, phase switch error in the phased genotypes of the parent between the sites Beg and End, detected\n");
     printf("#   as a change of the transmitted haplotype which occurs in all children at once\n");
     printf("# SW\t[2]Chrom\t[3]Beg\t[4]End\t[5]Parent\t[6]Role\n");
@@ -277,7 +424,7 @@ int init(int argc, char **argv, bcf_hdr_t *in, bcf_hdr_t *out)
     args.rec_rate    = 1e-8;
     args.err_rate    = 1e-2;
     args.switch_rate = 1e-3;
-    char *ped_fname = NULL, *tmp;
+    char *ped_fname = NULL, *tmp, *map_fname[3] = {NULL,NULL,NULL};
     static struct option loptions[] =
     {
         {"ped",required_argument,NULL,'p'},
@@ -285,15 +432,21 @@ int init(int argc, char **argv, bcf_hdr_t *in, bcf_hdr_t *out)
         {"error-rate",required_argument,NULL,'e'},
         {"switch-rate",required_argument,NULL,'s'},
         {"unphased",no_argument,NULL,'u'},
+        {"genetic-map",required_argument,NULL,'m'},
+        {"map-father",required_argument,NULL,1},
+        {"map-mother",required_argument,NULL,2},
         {0,0,0,0}
     };
     int c;
-    while ((c = getopt_long(argc, argv, "?hp:r:e:s:u",loptions,NULL)) >= 0)
+    while ((c = getopt_long(argc, argv, "?hp:r:e:s:um:",loptions,NULL)) >= 0)
     {
         switch (c)
         {
             case 'p': ped_fname = optarg; break;
             case 'u': args.ignore_phase = 1; break;
+            case 'm': map_fname[0] = optarg; break;
+            case  1 : map_fname[1] = optarg; break;
+            case  2 : map_fname[2] = optarg; break;
             case 'r':
                 args.rec_rate = strtod(optarg,&tmp);
                 if ( *tmp || tmp==optarg || args.rec_rate<=0 || args.rec_rate>=0.5 ) error("Could not parse: -r %s\n", optarg);
@@ -316,6 +469,8 @@ int init(int argc, char **argv, bcf_hdr_t *in, bcf_hdr_t *out)
     int ps_id = bcf_hdr_id2int(in,BCF_DT_ID,"PS");
     if ( ps_id>=0 && bcf_hdr_idinfo_exists(in,BCF_HL_FMT,ps_id) && bcf_hdr_id2type(in,BCF_HL_FMT,ps_id)==BCF_HT_INT ) args.has_ps = 1;
     parse_ped(&args, ped_fname);
+    if ( map_fname[1] || map_fname[0] ) args.gmap[1].fname = strdup(map_fname[1] ? map_fname[1] : map_fname[0]);
+    if ( map_fname[2] || map_fname[0] ) args.gmap[0].fname = strdup(map_fname[2] ? map_fname[2] : map_fname[0]);
     args.score = (double*) malloc(sizeof(double)<<(MAX_CHILDREN+1));
     args.src   = (uint16_t*) malloc(sizeof(uint16_t)<<(MAX_CHILDREN+1));
     print_header(&args);
@@ -424,8 +579,11 @@ static void flush_parent(args_t *args, parent_t *par)
         args->mpath = nsite;
         args->path = (uint16_t*) realloc(args->path, sizeof(uint16_t)*args->mpath);
         args->flip = (int*) realloc(args->flip, sizeof(int)*args->mpath);
-        if ( !args->path || !args->flip ) error("Out of memory\n");
+        args->cm   = (double*) realloc(args->cm, sizeof(double)*args->mpath);
+        if ( !args->path || !args->flip || !args->cm ) error("Out of memory\n");
     }
+    double *cm = args->cm;
+    for (i=0; i<nsite; i++) cm[i] = gmap_pos2cm(args, &args->gmap[par->is_father], site[i].pos);
     if ( (size_t)nsite*nstate > args->mbptr )
     {
         args->mbptr = (size_t)nsite*nstate;
@@ -450,7 +608,7 @@ static void flush_parent(args_t *args, parent_t *par)
             for (j=0; j<nstate; j++) score[j] = 0;
         else
         {
-            double rec = 0.5*(1 - exp(-2*args->rec_rate*(site[i].pos - site[i-1].pos)));
+            double rec = 0.5*(1 - exp(-0.02*(cm[i] - cm[i-1])));     // Haldane's map function
             if ( rec < 1e-12 ) rec = 1e-12;
             double lstay = log(1-rec), lflip = log(rec);
             for (j=0; j<nstate; j++) src[j] = j;
@@ -524,51 +682,67 @@ static void flush_parent(args_t *args, parent_t *par)
         // and, if the parent is not phased, also in at least one sibling
         #define LOCALIZES(site) (((site).has & mask) && ((site).block>=0 || ((site).has & ~mask)))
 
-        int iflip, nleft = 0, ibeg = 0;
-        for (iflip=0; iflip<nflip; iflip++)
+        // The orientation at the first phased site, so that the haplotype labels
+        // correspond to the order of alleles in the phased parental genotypes
+        int orient = 0;
+        if ( use_orient )
+            for (i=0; i<nsite; i++)
+                if ( site[i].block>=0 ) { orient = (path[i]>>nchild)&1; break; }
+
+        // The segments [ibeg,iend) are delimited by crossovers, reported are the
+        // first and last informative site [ileft,iright]
+        int iseg, prev_iright = 0, prev_n = 0;
+        double prev_len = 0;
+        for (iseg=0; iseg<=nflip; iseg++)
         {
-            int iflip_next = iflip+1 < nflip ? flip[iflip+1] : nsite;
-            int nright = 0;
-            for (i=flip[iflip]; i<iflip_next; i++)
-                if ( LOCALIZES(site[i]) ) nright++;
-            if ( !iflip )
-                for (i=0; i<flip[0]; i++)
-                    if ( LOCALIZES(site[i]) ) nleft++;
-
-            // the closest flanking informative sites
-            int ileft = flip[iflip]-1, iright = flip[iflip];
-            while ( ileft > ibeg && !LOCALIZES(site[ileft]) ) ileft--;
-            while ( iright < iflip_next-1 && !LOCALIZES(site[iright]) ) iright++;
-
-            // With two siblings the crossover can be assigned to one of them
-            // only if the parent is phased across the breakpoint
-            int ambiguous = 0;
-            if ( nchild==2 )
+            int ibeg = iseg ? flip[iseg-1] : 0;
+            int iend = iseg < nflip ? flip[iseg] : nsite;
+            int ileft = ibeg, iright = iend-1, n = 0;
+            for (i=ibeg; i<iend; i++)
+                if ( LOCALIZES(site[i]) ) n++;
+            if ( n )
             {
-                int lblock = -1, rblock = -2;
-                for (i=flip[iflip]-1; i>=0; i--)
-                    if ( site[i].block>=0 ) { lblock = site[i].block; break; }
-                for (i=flip[iflip]; i<nsite; i++)
-                    if ( site[i].block>=0 ) { rblock = site[i].block; break; }
-                if ( lblock!=rblock ) ambiguous = 1;
+                while ( !LOCALIZES(site[ileft]) ) ileft++;
+                while ( !LOCALIZES(site[iright]) ) iright--;
             }
+            double len = cm[iright] - cm[ileft];
 
-            printf("CO\t%s\t%"PRIhts_pos"\t%"PRIhts_pos"\t", chr,site[ileft].pos+1,site[iright].pos+1);
-            if ( ambiguous )
+            if ( iseg )
             {
-                printf("%s,%s", bcf_hdr_int2id(args->hdr,BCF_DT_SAMPLE,par->child[0].smpl),bcf_hdr_int2id(args->hdr,BCF_DT_SAMPLE,par->child[1].smpl));
-                par->child[0].namb++;
-                par->child[1].namb++;
-            }
-            else
-            {
-                printf("%s", child_name);
-                child->nco++;
-            }
-            printf("\t%s\t%s\t%d\t%d\n", par_name,role,nleft,nright);
+                // With two siblings the crossover can be assigned to one of them
+                // only if the parent is phased across the breakpoint
+                int ambiguous = 0;
+                if ( nchild==2 )
+                {
+                    int lblock = -1, rblock = -2;
+                    for (i=ibeg-1; i>=0; i--)
+                        if ( site[i].block>=0 ) { lblock = site[i].block; break; }
+                    for (i=ibeg; i<nsite; i++)
+                        if ( site[i].block>=0 ) { rblock = site[i].block; break; }
+                    if ( lblock!=rblock ) ambiguous = 1;
+                }
 
-            nleft = nright;
-            ibeg  = flip[iflip];
+                printf("CO\t%s\t%"PRIhts_pos"\t%"PRIhts_pos"\t", chr,site[prev_iright].pos+1,site[ileft].pos+1);
+                if ( ambiguous )
+                {
+                    printf("%s,%s", bcf_hdr_int2id(args->hdr,BCF_DT_SAMPLE,par->child[0].smpl),bcf_hdr_int2id(args->hdr,BCF_DT_SAMPLE,par->child[1].smpl));
+                    par->child[0].namb++;
+                    par->child[1].namb++;
+                }
+                else
+                {
+                    printf("%s", child_name);
+                    child->nco++;
+                }
+                printf("\t%s\t%s\t%d\t%d\t%.4f\t%.4f\n", par_name,role,prev_n,n,prev_len,len);
+            }
+            if ( n )
+                printf("IBD\t%s\t%"PRIhts_pos"\t%"PRIhts_pos"\t%s\t%s\t%s\t%d\t%d\t%.4f\n", chr,site[ileft].pos+1,site[iright].pos+1,
+                    child_name,par_name,role, 1 + (((path[ibeg]>>k)&1) ^ orient), n,len);
+
+            prev_iright = iright;
+            prev_n   = n;
+            prev_len = len;
         }
         #undef LOCALIZES
     }
@@ -589,6 +763,22 @@ bcf1_t *process(bcf1_t *rec)
     {
         flush(&args);
         args.prev_rid = rec->rid;
+        gmap_load(&args, &args.gmap[0], bcf_seqname(args.hdr,rec));
+        if ( args.gmap[0].fname && args.gmap[1].fname && !strcmp(args.gmap[0].fname,args.gmap[1].fname) )
+        {
+            // the same map for both sexes, avoid reading and reporting twice
+            gmap_t *src = &args.gmap[0], *dst = &args.gmap[1];
+            dst->n = src->n;
+            if ( src->n )
+            {
+                hts_expand(hts_pos_t,src->n,dst->m,dst->pos);
+                dst->cm = (double*) realloc(dst->cm, sizeof(double)*dst->m);
+                memcpy(dst->pos, src->pos, sizeof(*src->pos)*src->n);
+                memcpy(dst->cm, src->cm, sizeof(*src->cm)*src->n);
+            }
+        }
+        else
+            gmap_load(&args, &args.gmap[1], bcf_seqname(args.hdr,rec));
     }
 
     int nsmpl = bcf_hdr_nsamples(args.hdr);
@@ -690,4 +880,7 @@ void destroy(void)
     free(args.bptr);
     free(args.path);
     free(args.flip);
+    free(args.cm);
+    gmap_destroy(&args.gmap[0]);
+    gmap_destroy(&args.gmap[1]);
 }

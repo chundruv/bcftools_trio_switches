@@ -5,8 +5,14 @@
 #   up to the next crossover or the chromosome end. Crossovers supported by few sites and pairs of nearby
 #   crossovers are likely genotyping artefacts or gene conversions and should be filtered. When the parent
 #   has only one child, phase switch errors in the parent appear as crossovers. When the crossover cannot
-#   be assigned to one of two siblings, both are listed in the Child column.
-# CO	[2]Chrom	[3]Beg	[4]End	[5]Child	[6]Parent	[7]Role	[8]nLeft	[9]nRight
+#   be assigned to one of two siblings, both are listed in the Child column. The columns cMLeft and cMRight
+#   give the genetic length of the flanking segments.
+# CO	[2]Chrom	[3]Beg	[4]End	[5]Child	[6]Parent	[7]Role	[8]nLeft	[9]nRight	[10]cMLeft	[11]cMRight
+# IBD, segment of the parental haplotype inherited by the child, delimited by crossovers. Haplotype is 1 or 2
+#   for the first or second allele of the phased genotypes of the parent (up to phase switch errors). For
+#   unphased parents the labels are arbitrary, but siblings with the same label share the haplotype
+#   identical by descent. The coordinates are the first and last informative site of the segment.
+# IBD	[2]Chrom	[3]Beg	[4]End	[5]Child	[6]Parent	[7]Role	[8]Haplotype	[9]nSites	[10]cM
 # SW, phase switch error in the phased genotypes of the parent between the sites Beg and End, detected
 #   as a change of the transmitted haplotype which occurs in all children at once
 # SW	[2]Chrom	[3]Beg	[4]End	[5]Parent	[6]Role
@@ -18,16 +24,29 @@
 # PAR, per parent summary
 # PAR	[2]Parent	[3]Role	[4]nChildren	[5]nSites	[6]nPhaseSwitches
 SW	chr1	39527273	39807887	dad	father
-CO	chr1	42639033	43429916	kid2	dad	father	192	29
+IBD	chr1	383134	49929426	kid1	dad	father	1	227	49.5463
+IBD	chr1	106351	42639033	kid2	dad	father	2	192	42.5327
+CO	chr1	42639033	43429916	kid2	dad	father	192	29	42.5327	6.4995
+IBD	chr1	43429916	49929426	kid2	dad	father	1	29	6.4995
 SW	chr1	39420279	39671636	mum	mother
-CO	chr1	30592112	30720375	kid1	mum	mother	141	19
-CO	chr1	34959586	35736841	kid1	mum	mother	19	28
-CO	chr1	42639771	43182278	kid1	mum	mother	28	27
+IBD	chr1	141335	30592112	kid1	mum	mother	1	141	30.4508
+CO	chr1	30592112	30720375	kid1	mum	mother	141	19	30.4508	4.2392
+IBD	chr1	30720375	34959586	kid1	mum	mother	2	19	4.2392
+CO	chr1	34959586	35736841	kid1	mum	mother	19	28	4.2392	6.9029
+IBD	chr1	35736841	42639771	kid1	mum	mother	1	28	6.9029
+CO	chr1	42639771	43182278	kid1	mum	mother	28	27	6.9029	6.7286
+IBD	chr1	43182278	49910920	kid1	mum	mother	2	27	6.7286
+IBD	chr1	141335	49910920	kid2	mum	mother	2	212	49.7696
 SW	chr2	11512389	11516093	dad	father
 SW	chr2	15849374	16422025	dad	father
+IBD	chr2	7712	49915115	kid1	dad	father	2	231	49.9074
+IBD	chr2	7712	49915115	kid2	dad	father	1	233	49.9074
 SW	chr2	27098161	27392689	mum	mother
 SW	chr2	31714706	32175684	mum	mother
-CO	chr2	35921577	36266880	kid1	mum	mother	143	62
+IBD	chr2	66766	35921577	kid1	mum	mother	2	143	35.8548
+CO	chr2	35921577	36266880	kid1	mum	mother	143	62	35.8548	13.7166
+IBD	chr2	36266880	49983442	kid1	mum	mother	1	62	13.7166
+IBD	chr2	66766	49983442	kid2	mum	mother	2	208	49.9167
 SMPL	kid1	dad	father	458	458	3	1	0	0
 SMPL	kid2	dad	father	454	454	2	2	1	0
 SMPL	kid1	mum	mother	420	420	0	0	4	0
