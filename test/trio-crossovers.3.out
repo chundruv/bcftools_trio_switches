@@ -1,0 +1,43 @@
+#
+# CO, crossover in the gamete transmitted from the parent to the child. The crossover occurred between
+#   the positions Beg and End, the closest flanking informative sites. The columns nLeft and
+#   nRight give the number of informative sites supporting the haplotype segment to the left and right,
+#   up to the next crossover or the chromosome end. Crossovers supported by few sites and pairs of nearby
+#   crossovers are likely genotyping artefacts or gene conversions and should be filtered. When the parent
+#   has only one child, phase switch errors in the parent appear as crossovers. When the crossover cannot
+#   be assigned to one of two siblings, both are listed in the Child column.
+# CO	[2]Chrom	[3]Beg	[4]End	[5]Child	[6]Parent	[7]Role	[8]nLeft	[9]nRight
+# SW, phase switch error in the phased genotypes of the parent between the sites Beg and End, detected
+#   as a change of the transmitted haplotype which occurs in all children at once
+# SW	[2]Chrom	[3]Beg	[4]End	[5]Parent	[6]Role
+# SMPL, per child and parent summary: the number of informative sites; informative sites at which the
+#   parent was phased; sites discordant with the inferred haplotype (genotyping errors, gene conversions);
+#   Mendelian errors at sites heterozygous in the parent; crossovers assigned to the child; and crossovers
+#   which could not be assigned to one of two siblings
+# SMPL	[2]Child	[3]Parent	[4]Role	[5]nInformative	[6]nPhased	[7]nDiscordant	[8]nMendelErr	[9]nCrossovers	[10]nAmbiguous
+# PAR, per parent summary
+# PAR	[2]Parent	[3]Role	[4]nChildren	[5]nSites	[6]nPhaseSwitches
+CO	chr1	24447875	24937852	kid1	dad	father	110	31
+CO	chr1	29812400	30748976	kid1	dad	father	31	10
+CO	chr1	33459119	33976199	kid1	dad	father	10	4
+CO	chr1	34919378	35277596	kid1	dad	father	4	56
+CO	chr1	47427530	49116623	kid1	dad	father	56	3
+CO	chr1	11103536	11931297	kid2	dad	father	51	171
+CO	chr1	35435084	35516802	kid3	dad	father	164	57
+CO	chr1	1771236	2744241	kid1	mum	mother	11	193
+CO	chr1	40332187	40508835	kid2	mum	mother	177	42
+CO	chr2	8323855	8791614	kid1	dad	father	46	165
+CO	chr2	47696147	48434787	kid1	dad	father	165	9
+CO	chr2	12235138	12424214	kid2	dad	father	55	135
+CO	chr2	42049226	42312992	kid2	dad	father	135	26
+CO	chr2	4356123	6570042	kid2	mum	mother	22	5
+CO	chr2	8294373	8501697	kid2	mum	mother	5	198
+CO	chr2	9375052	9416343	kid3	mum	mother	34	188
+SMPL	kid1	dad	father	444	0	2	1	7	0
+SMPL	kid2	dad	father	447	0	1	4	3	0
+SMPL	kid3	dad	father	444	0	0	2	1	0
+SMPL	kid1	mum	mother	441	0	0	1	1	0
+SMPL	kid2	mum	mother	453	0	1	0	3	0
+SMPL	kid3	mum	mother	448	0	0	0	1	0
+PAR	dad	father	3	484	0
+PAR	mum	mother	3	484	0

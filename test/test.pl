@@ -881,6 +881,9 @@ run_test(\&test_vcf_plugin,$opts,in=>'view',out=>'view.GTisec.m.out',cmd=>'+GTis
 run_test(\&test_vcf_plugin,$opts,in=>'view',out=>'view.GTisec.mv.out',cmd=>'+GTisec',args=>'-- -mv | grep -v bcftools');
 run_test(\&test_vcf_plugin,$opts,in=>'view',out=>'view.GTisec.v.out',cmd=>'+GTisec',args=>'-- -v | grep -v bcftools');
 run_test(\&test_vcf_plugin,$opts,in=>'trio',out=>'trio.out',cmd=>'+trio-switch-rate',args=>'-- -p {PATH}/trio.ped | grep -v bcftools');
+run_test(\&test_vcf_plugin,$opts,in=>'trio-crossovers',out=>'trio-crossovers.1.out',cmd=>'+trio-crossovers',args=>'-- -p {PATH}/trio-crossovers.ped | grep -v bcftools');
+run_test(\&test_vcf_plugin,$opts,in=>'trio-crossovers',out=>'trio-crossovers.2.out',cmd=>'+trio-crossovers',args=>'-- -p {PATH}/trio-crossovers.ped -u | grep -v bcftools');
+run_test(\&test_vcf_plugin,$opts,in=>'trio-crossovers.3',out=>'trio-crossovers.3.out',cmd=>'+trio-crossovers',args=>'-- -p {PATH}/trio-crossovers.3.ped | grep -v bcftools');
 run_test(\&test_vcf_plugin,$opts,in=>'trio-stats',out=>'trio-stats.out',cmd=>'+trio-stats',args=>'-a 1 -p {PATH}/trio-stats.ped -d mendel-errors,transmitted | grep -v ^CMD');
 run_test(\&test_vcf_plugin,$opts,in=>'trio-stats',out=>'trio-stats.2.out',cmd=>'+trio-stats',args=>'-p {PATH}/trio-stats.ped -d mendel-errors,transmitted | grep -v ^CMD');
 run_test(\&test_vcf_plugin,$opts,in=>'indel-stats',out=>'smpl-stats.1.out',cmd=>'+smpl-stats',args=>'| grep -v ^CMD');
