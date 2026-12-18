@@ -1,6 +1,6 @@
 /*  vcfannotate.c -- Annotate and edit VCF/BCF files.
 
-    Copyright (C) 2013-2024 Genome Research Ltd.
+    Copyright (C) 2013-2026 Genome Research Ltd.
 
     Author: Petr Danecek <pd3@sanger.ac.uk>
 
@@ -48,6 +48,14 @@ THE SOFTWARE.  */
 #include "dbuf.h"
 
 struct _args_t;
+
+typedef struct
+{
+    int type;   // one of BCF_HL_INFO, BCF_HL_FMT, BCF_HL_FLT
+    int old_id, new_id;
+    char *old_tag, *new_tag;
+}
+rename_tag_t;
 
 typedef struct _rm_tag_t
 {
@@ -99,6 +107,8 @@ typedef struct _annot_col_t
         mm_dbl_ndat;    // the number of merged rows (for calculating the average)
     double
         *mm_dbl;
+    int *mm_cnt;                    // per-element number of non-missing merged values (for the average)
+    size_t mm_cnt_nalloc;
     void *ptr;
     int mptr, done;
 }
@@ -178,12 +188,12 @@ typedef struct _args_t
     char *tmps, *tmps2, **tmpp, **tmpp2;
     kstring_t tmpks;
 
+    rename_tag_t *rename_annots_map;
+    int rename_annots_nmap;
     char **argv, *output_fname, *targets_fname, *regions_list, *header_fname;
-    char *remove_annots, *columns, *rename_chrs, *rename_annots, *sample_names, *mark_sites;
-    char **rename_annots_map;
+    char *remove_annots, *columns, *rename_chrs, *rename_annots_file, *sample_names, *mark_sites;
     char *min_overlap_str;
     float min_overlap_ann, min_overlap_vcf;
-    int rename_annots_nmap;
     kstring_t merge_method_str;
     int argc, drop_header, record_cmd_line, tgts_is_vcf, mark_sites_logic, force, single_overlaps;
     int columns_is_file, has_append_mode, pair_logic;
@@ -578,6 +588,7 @@ static int setter_filter(args_t *args, bcf1_t *line, annot_col_t *col, void *dat
     annot_line_t *tab = (annot_line_t*) data;
     if ( tab->cols[col->icol][0]=='.' && !tab->cols[col->icol][1] ) // don't overwrite with a missing value unless asked
     {
+        if ( !(col->replace & CARRY_OVER_MISSING) ) return 1;
         if ( (col->replace & CARRY_OVER_MISSING) && (col->replace & (REPLACE_ALL|REPLACE_NON_MISSING)) ) bcf_update_filter(args->hdr_out,line,NULL,0);
         return 0;
     }
@@ -631,7 +642,7 @@ static int vcf_setter_filter(args_t *args, bcf1_t *line, annot_col_t *col, void 
 static int setter_pos(args_t *args, bcf1_t *line, annot_col_t *col, void *data)
 {
     annot_line_t *tab = (annot_line_t*) data;
-    if ( tab->cols[col->icol] && tab->cols[col->icol][0]=='.' && !tab->cols[col->icol][1] ) return 0; // don't replace with "."
+    if ( tab->cols[col->icol] && tab->cols[col->icol][0]=='.' && !tab->cols[col->icol][1] ) return 1; // don't replace with "."
     char *tmp;
     int pos = strtol(tab->cols[col->icol], &tmp, 10);
     if ( tmp==tab->cols[col->icol] )
@@ -654,7 +665,7 @@ static int setter_id(args_t *args, bcf1_t *line, annot_col_t *col, void *data)
     //      .   y       y        -c +ID, -c ID
     //
     annot_line_t *tab = (annot_line_t*) data;
-    if ( tab->cols[col->icol] && tab->cols[col->icol][0]=='.' && !tab->cols[col->icol][1] ) return 0; // don't replace with "."
+    if ( tab->cols[col->icol] && tab->cols[col->icol][0]=='.' && !tab->cols[col->icol][1] ) return 1; // don't replace with "."
     if ( col->replace & SET_OR_APPEND ) return bcf_add_id(args->hdr_out,line,tab->cols[col->icol]);
     if ( !(col->replace & REPLACE_MISSING) ) return bcf_update_id(args->hdr_out,line,tab->cols[col->icol]);
 
@@ -726,6 +737,7 @@ static int setter_qual(args_t *args, bcf1_t *line, annot_col_t *col, void *data)
     char *str = tab->cols[col->icol];
     if ( str[0]=='.' && str[1]==0 ) // don't overwrite with a missing value unless asked
     {
+        if ( !(col->replace & CARRY_OVER_MISSING) ) return 1;
         if ( (col->replace & CARRY_OVER_MISSING) && (col->replace & (REPLACE_ALL|REPLACE_NON_MISSING)) ) bcf_float_set_missing(line->qual);
         return 0;
     }
@@ -756,6 +768,7 @@ static int setter_info_flag(args_t *args, bcf1_t *line, annot_col_t *col, void *
     char *str = tab->cols[col->icol];
     if ( str[0]=='.' && str[1]==0 ) // don't overwrite with a missing value unless asked
     {
+        if ( !(col->replace & CARRY_OVER_MISSING) ) return 1;
         if ( (col->replace & CARRY_OVER_MISSING) && (col->replace & (REPLACE_ALL|REPLACE_NON_MISSING)) ) bcf_update_info_flag(args->hdr_out,line,col->hdr_key_dst,NULL,0);
         return 0;
     }
@@ -774,6 +787,7 @@ static int vcf_setter_info_flag(args_t *args, bcf1_t *line, annot_col_t *col, vo
 }
 static int setter_ARinfo_int32(args_t *args, bcf1_t *line, annot_col_t *col, int nals, char **als, int ntmpi)
 {
+    if ( !nals ) error("Cannot fill Number=R,A tags without --columns ..,REF,ALT,..\n");
     if ( col->number==BCF_VL_A && ntmpi!=nals-1 && (ntmpi!=1 || args->tmpi[0]!=bcf_int32_missing || args->tmpi[1]!=bcf_int32_vector_end) )
         error("Incorrect number of values (%d) for the %s tag at %s:%"PRId64"\n", ntmpi,col->hdr_key_src,bcf_seqname(args->hdr,line),(int64_t) line->pos+1);
     else if ( col->number==BCF_VL_R && ntmpi!=nals && (ntmpi!=1 || args->tmpi[0]!=bcf_int32_missing || args->tmpi[1]!=bcf_int32_vector_end) )
@@ -784,7 +798,7 @@ static int setter_ARinfo_int32(args_t *args, bcf1_t *line, annot_col_t *col, int
     if ( !map ) error("REF alleles not compatible at %s:%"PRId64"\n", bcf_seqname(args->hdr,line),(int64_t) line->pos+1);
 
     // fill in any missing values in the target VCF (or all, if not present)
-    int ntmpi2 = bcf_get_info_float(args->hdr, line, col->hdr_key_dst, &args->tmpi2, &args->mtmpi2);
+    int ntmpi2 = bcf_get_info_int32(args->hdr, line, col->hdr_key_dst, &args->tmpi2, &args->mtmpi2);
     if ( ntmpi2 < ndst ) hts_expand(int32_t,ndst,args->mtmpi2,args->tmpi2);
 
     int i;
@@ -801,7 +815,8 @@ static int setter_ARinfo_int32(args_t *args, bcf1_t *line, annot_col_t *col, int
 
         args->tmpi2[i] = args->tmpi[ map[i] ];
     }
-    return bcf_update_info_int32(args->hdr_out,line,col->hdr_key_dst,args->tmpi2,ndst);
+    int ret = bcf_update_info_int32(args->hdr_out,line,col->hdr_key_dst,args->tmpi2,ndst);
+    return ret<0 ? ret : 1;
 }
 static int setter_info_int(args_t *args, bcf1_t *line, annot_col_t *col, void *data)
 {
@@ -855,8 +870,8 @@ static int setter_info_int(args_t *args, bcf1_t *line, annot_col_t *col, void *d
             else
             {
                 args->tmpi[ntmpi-1] = strtol(str, &end, 10);
-                if ( end==str )
-                    error("Could not parse %s at %s:%"PRId64" .. [%s]\n", col->hdr_key_src,bcf_seqname(args->hdr,line),(int64_t) line->pos+1,tab->cols[col->icol]);
+                if ( end==str || (*end && *end!=',') )
+                    error("Could not parse %s (Type=Integer) at %s:%"PRId64" .. [%s]\n", col->hdr_key_src,bcf_seqname(args->hdr,line),(int64_t) line->pos+1,tab->cols[col->icol]);
                 str = end+1;
             }
         }
@@ -866,8 +881,12 @@ static int setter_info_int(args_t *args, bcf1_t *line, annot_col_t *col, void *d
             {
                 col->mm_dbl_nused = ntmpi;
                 hts_expand(double,col->mm_dbl_nused,col->mm_dbl_nalloc,col->mm_dbl);
+                hts_expand(int,col->mm_dbl_nused,col->mm_cnt_nalloc,col->mm_cnt);
                 for (i=0; i<ntmpi; i++)
+                {
                     col->mm_dbl[i] = args->tmpi[i];
+                    col->mm_cnt[i] = args->tmpi[i]==bcf_int32_missing ? 0 : 1;
+                }
             }
             else
             {
@@ -882,12 +901,19 @@ static int setter_info_int(args_t *args, bcf1_t *line, annot_col_t *col, void *d
                 else
                 {
                     if ( ntmpi!=col->mm_dbl_nused ) error("Error: cannot merge fields of unequal length\n");
-                    if ( col->merge_method==MM_SUM || col->merge_method==MM_AVG )
-                        for (i=0; i<ntmpi; i++) col->mm_dbl[i] += args->tmpi[i];
-                    else if ( col->merge_method==MM_MIN )
-                        for (i=0; i<ntmpi; i++) { if ( col->mm_dbl[i] > args->tmpi[i] ) col->mm_dbl[i] = args->tmpi[i]; }
-                    else if ( col->merge_method==MM_MAX )
-                        for (i=0; i<ntmpi; i++) { if ( col->mm_dbl[i] < args->tmpi[i] ) col->mm_dbl[i] = args->tmpi[i]; }
+                    for (i=0; i<ntmpi; i++)
+                    {
+                        // missing values (present only with -c .TAG) are skipped, the merged value is
+                        // calculated from the non-missing values only
+                        if ( args->tmpi[i]==bcf_int32_missing ) continue;
+                        if ( !col->mm_cnt[i]++ ) { col->mm_dbl[i] = args->tmpi[i]; continue; }
+                        if ( col->merge_method==MM_SUM || col->merge_method==MM_AVG )
+                            col->mm_dbl[i] += args->tmpi[i];
+                        else if ( col->merge_method==MM_MIN )
+                        { if ( col->mm_dbl[i] > args->tmpi[i] ) col->mm_dbl[i] = args->tmpi[i]; }
+                        else if ( col->merge_method==MM_MAX )
+                        { if ( col->mm_dbl[i] < args->tmpi[i] ) col->mm_dbl[i] = args->tmpi[i]; }
+                    }
                 }
             }
             col->mm_dbl_ndat++;
@@ -905,12 +931,21 @@ static int setter_info_int(args_t *args, bcf1_t *line, annot_col_t *col, void *d
     {
         ntmpi = col->mm_dbl_nused;
         hts_expand(int32_t,ntmpi,args->mtmpi,args->tmpi);
-        for (i=0; i<ntmpi; i++) args->tmpi[i] = col->mm_dbl[i]/col->mm_dbl_ndat;
+        for (i=0; i<ntmpi; i++)
+        {
+            if ( !col->mm_cnt[i] )
+                args->tmpi[i] = bcf_int32_missing;
+            else
+                args->tmpi[i] = col->mm_dbl[i]/col->mm_cnt[i];
+        }
         col->mm_dbl_nused = col->mm_dbl_ndat = 0;
     }
 
     if ( col->number==BCF_VL_A || col->number==BCF_VL_R )
+    {
+        assert(tab);
         return setter_ARinfo_int32(args,line,col,tab->nals,tab->als,ntmpi);
+    }
 
     if ( col->replace & REPLACE_MISSING )
     {
@@ -938,6 +973,7 @@ static int vcf_setter_info_int(args_t *args, bcf1_t *line, annot_col_t *col, voi
 }
 static int setter_ARinfo_real(args_t *args, bcf1_t *line, annot_col_t *col, int nals, char **als, int ntmpf)
 {
+    if ( !nals ) error("Cannot fill Number=R,A tags without --columns ..,REF,ALT,..\n");
     if ( col->number==BCF_VL_A && ntmpf!=nals-1 && (ntmpf!=1 || !bcf_float_is_missing(args->tmpf[0]) || !bcf_float_is_vector_end(args->tmpf[0])) )
         error("Incorrect number of values (%d) for the %s tag at %s:%"PRId64"\n", ntmpf,col->hdr_key_src,bcf_seqname(args->hdr,line),(int64_t) line->pos+1);
     else if ( col->number==BCF_VL_R && ntmpf!=nals && (ntmpf!=1 || !bcf_float_is_missing(args->tmpf[0]) || !bcf_float_is_vector_end(args->tmpf[0])) )
@@ -965,7 +1001,8 @@ static int setter_ARinfo_real(args_t *args, bcf1_t *line, annot_col_t *col, int 
 
         args->tmpf2[i] = args->tmpf[ map[i] ];
     }
-    return bcf_update_info_float(args->hdr_out,line,col->hdr_key_dst,args->tmpf2,ndst);
+    int ret = bcf_update_info_float(args->hdr_out,line,col->hdr_key_dst,args->tmpf2,ndst);
+    return ret<0 ? ret : 1;
 }
 static int setter_info_real(args_t *args, bcf1_t *line, annot_col_t *col, void *data)
 {
@@ -1033,12 +1070,19 @@ static int setter_info_real(args_t *args, bcf1_t *line, annot_col_t *col, void *
             {
                 col->mm_dbl_nused = ntmpf;
                 hts_expand(double,col->mm_dbl_nused,col->mm_dbl_nalloc,col->mm_dbl);
+                hts_expand(int,col->mm_dbl_nused,col->mm_cnt_nalloc,col->mm_cnt);
                 for (i=0; i<ntmpf; i++)
                 {
                     if ( bcf_float_is_missing(args->tmpf[i]) )
+                    {
                         bcf_double_set_missing(col->mm_dbl[i]);
+                        col->mm_cnt[i] = 0;
+                    }
                     else
+                    {
                         col->mm_dbl[i] = args->tmpf[i];
+                        col->mm_cnt[i] = 1;
+                    }
                 }
             }
             else
@@ -1059,12 +1103,19 @@ static int setter_info_real(args_t *args, bcf1_t *line, annot_col_t *col, void *
                 else
                 {
                     if ( ntmpf!=col->mm_dbl_nused ) error("Error: cannot merge fields of unequal length\n");
-                    if ( col->merge_method==MM_SUM || col->merge_method==MM_AVG )
-                        for (i=0; i<ntmpf; i++) col->mm_dbl[i] += args->tmpf[i];
-                    else if ( col->merge_method==MM_MIN )
-                        for (i=0; i<ntmpf; i++) { if ( col->mm_dbl[i] > args->tmpf[i] ) col->mm_dbl[i] = args->tmpf[i]; }
-                    else if ( col->merge_method==MM_MAX )
-                        for (i=0; i<ntmpf; i++) { if ( col->mm_dbl[i] < args->tmpf[i] ) col->mm_dbl[i] = args->tmpf[i]; }
+                    for (i=0; i<ntmpf; i++)
+                    {
+                        // missing values (present only with -c .TAG) are skipped, the merged value is
+                        // calculated from the non-missing values only
+                        if ( bcf_float_is_missing(args->tmpf[i]) ) continue;
+                        if ( !col->mm_cnt[i]++ ) { col->mm_dbl[i] = args->tmpf[i]; continue; }
+                        if ( col->merge_method==MM_SUM || col->merge_method==MM_AVG )
+                            col->mm_dbl[i] += args->tmpf[i];
+                        else if ( col->merge_method==MM_MIN )
+                        { if ( col->mm_dbl[i] > args->tmpf[i] ) col->mm_dbl[i] = args->tmpf[i]; }
+                        else if ( col->merge_method==MM_MAX )
+                        { if ( col->mm_dbl[i] < args->tmpf[i] ) col->mm_dbl[i] = args->tmpf[i]; }
+                    }
                 }
             }
             col->mm_dbl_ndat++;
@@ -1088,12 +1139,21 @@ static int setter_info_real(args_t *args, bcf1_t *line, annot_col_t *col, void *
     {
         ntmpf = col->mm_dbl_nused;
         hts_expand(int32_t,ntmpf,args->mtmpf,args->tmpf);
-        for (i=0; i<ntmpf; i++) args->tmpf[i] = col->mm_dbl[i]/col->mm_dbl_ndat;
+        for (i=0; i<ntmpf; i++)
+        {
+            if ( !col->mm_cnt[i] )
+                bcf_float_set_missing(args->tmpf[i]);
+            else
+                args->tmpf[i] = col->mm_dbl[i]/col->mm_cnt[i];
+        }
         col->mm_dbl_nused = col->mm_dbl_ndat = 0;
     }
 
     if ( col->number==BCF_VL_A || col->number==BCF_VL_R )
+    {
+        assert(tab);
         return setter_ARinfo_real(args,line,col,tab->nals,tab->als,ntmpf);
+    }
 
     if ( col->replace & REPLACE_MISSING )
     {
@@ -1124,6 +1184,7 @@ int copy_string_field(char *src, int isrc, int src_len, kstring_t *dst, int idst
 static int setter_ARinfo_string(args_t *args, bcf1_t *line, annot_col_t *col, int nals, char **als)
 {
     assert( col->merge_method==MM_FIRST );
+    if ( !nals ) error("Cannot fill Number=R,A tags without --columns ..,REF,ALT,..\n");
 
     int nsrc = 1, lsrc = 0;
     while ( args->tmps[lsrc] )
@@ -1186,6 +1247,29 @@ void khash_str2int_clear_free(void *_hash)
         if (kh_exist(hash, k)) free((char*)kh_key(hash, k));
     kh_clear(str2int, hash);
 }
+static const char *escape_string(const char *str, char needle[], char **rmme, size_t *len)
+{
+    kstring_t tmp = {0,0,0};
+    const char *bp = str, *ep = str;
+    while ( *ep )
+    {
+        int i = 0;
+        while ( needle[i] && needle[i]!=*ep ) i++;
+        if ( !needle[i] ) { ep++; continue; }
+        kputsn(bp,ep-bp,&tmp);
+        ksprintf(&tmp,"%%%X",*ep);
+        bp = ++ep;
+    }
+    if ( !tmp.l )
+    {
+        *len = strlen(str);
+        return str;
+    }
+    kputs(bp,&tmp);
+    *len  = tmp.l;
+    *rmme = tmp.s;
+    return tmp.s;
+}
 static int setter_info_str(args_t *args, bcf1_t *line, annot_col_t *col, void *data)
 {
     if ( (col->replace & REPLACE_MISSING) && col->number!=BCF_VL_A && col->number!=BCF_VL_R )
@@ -1199,13 +1283,17 @@ static int setter_info_str(args_t *args, bcf1_t *line, annot_col_t *col, void *d
     if ( col->replace & SET_OR_APPEND ) col->merge_method=MM_UNIQUE;
 
     annot_line_t *tab = (annot_line_t*) data;
+    const char *escaped = NULL;
+    char *rmme = NULL;
 
-    int len = 0;
+    size_t len = 0;
     if ( tab )
     {
-        len = strlen(tab->cols[col->icol]);
-        if ( !len ) return 0;
-        if ( len==1 && tab->cols[col->icol][0]=='.' && col->merge_method!=MM_APPEND_MISSING && !(col->replace & CARRY_OVER_MISSING) ) return 1;
+        char *str = tab->cols[col->icol];
+        if ( !str || !*str ) return 0;
+        if ( !str[1] && str[0]=='.' && col->merge_method!=MM_APPEND_MISSING && !(col->replace & CARRY_OVER_MISSING) ) return 1;
+        char needle[] = {';','=',0};
+        escaped = escape_string(tab->cols[col->icol],needle,&rmme,&len);
     }
 
     if ( col->merge_method!=MM_FIRST )
@@ -1219,8 +1307,12 @@ static int setter_info_str(args_t *args, bcf1_t *line, annot_col_t *col, void *d
             if ( col->merge_method==MM_UNIQUE )
             {
                 if ( !col->mm_str_hash ) col->mm_str_hash = (khash_t(str2int)*)khash_str2int_init();
-                if ( khash_str2int_has_key(col->mm_str_hash, tab->cols[col->icol]) ) return 1;
-                khash_str2int_inc(col->mm_str_hash, strdup(tab->cols[col->icol]));
+                if ( khash_str2int_has_key(col->mm_str_hash, escaped) )
+                {
+                    free(rmme);
+                    return 1;
+                }
+                khash_str2int_inc(col->mm_str_hash, strdup(escaped));
             }
 
             if ( (col->replace & SET_OR_APPEND) && !col->mm_kstr.l )
@@ -1232,17 +1324,20 @@ static int setter_info_str(args_t *args, bcf1_t *line, annot_col_t *col, void *d
             }
 
             if ( col->mm_kstr.l ) kputc(',',&col->mm_kstr);
-            kputs(tab->cols[col->icol], &col->mm_kstr);
+            kputs(escaped, &col->mm_kstr);
+            free(rmme);
             return 1;
         }
-
         if ( col->mm_kstr.l )
         {
             hts_expand(char,col->mm_kstr.l+1,args->mtmps,args->tmps);
             memcpy(args->tmps,col->mm_kstr.s,col->mm_kstr.l+1);
         }
         else
+        {
+            free(rmme);
             return 0;
+        }
 
         // flush the line
         if ( col->merge_method==MM_UNIQUE )
@@ -1253,13 +1348,13 @@ static int setter_info_str(args_t *args, bcf1_t *line, annot_col_t *col, void *d
     {
         assert(tab);
         hts_expand(char,len+1,args->mtmps,args->tmps);
-        memcpy(args->tmps,tab->cols[col->icol],len+1);
-
+        memcpy(args->tmps,escaped,len+1);
         if ( col->number==BCF_VL_A || col->number==BCF_VL_R )
             return setter_ARinfo_string(args,line,col,tab->nals,tab->als);
     }
-
-    return bcf_update_info_string(args->hdr_out,line,col->hdr_key_dst,args->tmps);
+    int ret = bcf_update_info_string(args->hdr_out,line,col->hdr_key_dst,args->tmps);
+    free(rmme);
+    return ret;
 }
 static int vcf_setter_info_str(args_t *args, bcf1_t *line, annot_col_t *col, void *data)
 {
@@ -1474,7 +1569,7 @@ static int core_setter_format_int(args_t *args, bcf1_t *line, annot_col_t *col, 
             //       x  .     .    -TAG              .. REPLACE_NON_MISSING
             if ( col->replace & REPLACE_NON_MISSING ) { if ( dst[0]==bcf_int32_missing ) continue; }
             else if ( col->replace & REPLACE_MISSING ) { if ( dst[0]!=bcf_int32_missing ) continue; }
-            else if ( col->replace & REPLACE_ALL ) { if ( src[0]==bcf_int32_missing ) continue; }
+            else if ( (col->replace & REPLACE_ALL) && !(col->replace & CARRY_OVER_MISSING) ) { if ( src[0]==bcf_int32_missing ) continue; }
             for (j=0; j<nvals; j++) dst[j] = src[j];
             for (; j<ndst; j++) dst[j] = bcf_int32_vector_end;
         }
@@ -1492,7 +1587,7 @@ static int core_setter_format_int(args_t *args, bcf1_t *line, annot_col_t *col, 
             if ( args->sample_map[i]==-1 ) use_new_ann = 0;
             else if ( col->replace & REPLACE_NON_MISSING ) { if ( ori[0]==bcf_int32_missing ) use_new_ann = 0; }
             else if ( col->replace & REPLACE_MISSING ) { if ( ori[0]!=bcf_int32_missing ) use_new_ann = 0; }
-            else if ( col->replace & REPLACE_ALL ) { if ( ann[0]==bcf_int32_missing ) use_new_ann = 0; }
+            else if ( (col->replace & REPLACE_ALL) && !(col->replace & CARRY_OVER_MISSING) ) { if ( ann[0]==bcf_int32_missing ) use_new_ann = 0; }
             if ( !use_new_ann )
             {
                 for (j=0; j<ndst; j++) dst[j] = ori[j];
@@ -1540,7 +1635,7 @@ static int core_setter_format_real(args_t *args, bcf1_t *line, annot_col_t *col,
             float *dst = args->tmpf2 + ndst*i;
             if ( col->replace & REPLACE_NON_MISSING ) { if ( bcf_float_is_missing(dst[0]) ) continue; }
             else if ( col->replace & REPLACE_MISSING ) { if ( !bcf_float_is_missing(dst[0]) ) continue; }
-            else if ( col->replace & REPLACE_ALL ) { if ( bcf_float_is_missing(src[0]) ) continue; }
+            else if ( (col->replace & REPLACE_ALL) && !(col->replace & CARRY_OVER_MISSING) ) { if ( bcf_float_is_missing(src[0]) ) continue; }
             for (j=0; j<nvals; j++) dst[j] = src[j];
             for (; j<ndst; j++) bcf_float_set_vector_end(dst[j]);
         }
@@ -1558,7 +1653,7 @@ static int core_setter_format_real(args_t *args, bcf1_t *line, annot_col_t *col,
             if ( args->sample_map[i]==-1 ) use_new_ann = 0;
             else if ( col->replace & REPLACE_NON_MISSING ) { if ( bcf_float_is_missing(ori[0]) ) use_new_ann = 0; }
             else if ( col->replace & REPLACE_MISSING ) { if ( !bcf_float_is_missing(ori[0]) ) use_new_ann = 0; }
-            else if ( col->replace & REPLACE_ALL ) { if ( bcf_float_is_missing(ann[0]) ) use_new_ann = 0; }
+            else if ( (col->replace & REPLACE_ALL) && !(col->replace & CARRY_OVER_MISSING) ) { if ( bcf_float_is_missing(ann[0]) ) use_new_ann = 0; }
             if ( !use_new_ann )
             {
                 for (j=0; j<ndst; j++) dst[j] = ori[j];
@@ -1601,10 +1696,24 @@ static int core_setter_format_str(args_t *args, bcf1_t *line, annot_col_t *col, 
 
         if ( col->replace & REPLACE_NON_MISSING ) { if ( (*dst)[0]=='.' && (*dst)[1]==0 ) continue; }
         else if ( col->replace & REPLACE_MISSING ) { if ( (*dst)[0]!='.' || (*dst)[1]!=0 ) continue; }
-        else if ( col->replace & REPLACE_ALL ) { if ( (*src)[0]=='.' && (*src)[1]==0 ) continue; }
+        else if ( (col->replace & REPLACE_ALL) && !(col->replace & CARRY_OVER_MISSING) ) { if ( (*src)[0]=='.' && (*src)[1]==0 ) continue; }
         *dst = *src;
     }
     return bcf_update_format_string(args->hdr_out,line,col->hdr_key_dst,(const char**)args->tmpp2,nsmpl);
+}
+static int format_is_missing(args_t *args, annot_col_t *col, annot_line_t *tab)
+{
+    // A wholly missing row must not finish the column or overwrite existing samples.
+    if ( col->replace & CARRY_OVER_MISSING ) return 0;
+    int i;
+    for (i=0; i<bcf_hdr_nsamples(args->hdr_out); i++)
+    {
+        int isrc = args->sample_map ? args->sample_map[i] : i;
+        if ( isrc < 0 ) continue;
+        char *str = tab->cols[col->icol+isrc];
+        if ( str[0]!='.' || str[1] ) return 0;
+    }
+    return 1;
 }
 static int setter_format_int(args_t *args, bcf1_t *line, annot_col_t *col, void *data)
 {
@@ -1613,6 +1722,7 @@ static int setter_format_int(args_t *args, bcf1_t *line, annot_col_t *col, void 
     annot_line_t *tab = (annot_line_t*) data;
     if ( col->icol+args->nsmpl_annot > tab->ncols )
         error("Incorrect number of values for %s at %s:%"PRId64"\n",col->hdr_key_src,bcf_seqname(args->hdr,line),(int64_t) line->pos+1);
+    if ( format_is_missing(args,col,tab) ) return 1;
     int nvals = count_vals(tab,col->icol,col->icol+args->nsmpl_annot);
     hts_expand(int32_t,nvals*args->nsmpl_annot,args->mtmpi,args->tmpi);
 
@@ -1634,8 +1744,8 @@ static int setter_format_int(args_t *args, bcf1_t *line, annot_col_t *col, void 
 
             char *end = str;
             ptr[ival] = strtol(str, &end, 10);
-            if ( end==str )
-                error("Could not parse %s at %s:%"PRId64" .. [%s]\n", col->hdr_key_src,bcf_seqname(args->hdr,line),(int64_t) line->pos+1,tab->cols[col->icol]);
+            if ( end==str || (*end && *end!=',')  )
+                error("Could not parse %s (Type=Integer) at %s:%"PRId64" .. [%s]\n", col->hdr_key_src,bcf_seqname(args->hdr,line),(int64_t) line->pos+1,tab->cols[col->icol]);
 
             ival++;
             str = *end ? end+1 : end;
@@ -1652,6 +1762,7 @@ static int setter_format_real(args_t *args, bcf1_t *line, annot_col_t *col, void
     annot_line_t *tab = (annot_line_t*) data;
     if ( col->icol+args->nsmpl_annot > tab->ncols )
         error("Incorrect number of values for %s at %s:%"PRId64"\n",col->hdr_key_src,bcf_seqname(args->hdr,line),(int64_t) line->pos+1);
+    if ( format_is_missing(args,col,tab) ) return 1;
     int nvals = count_vals(tab,col->icol,col->icol+args->nsmpl_annot);
     hts_expand(float,nvals*args->nsmpl_annot,args->mtmpf,args->tmpf);
 
@@ -1692,43 +1803,62 @@ static int setter_format_str(args_t *args, bcf1_t *line, annot_col_t *col, void 
     annot_line_t *tab = (annot_line_t*) data;
     if ( col->icol+args->nsmpl_annot > tab->ncols )
         error("Incorrect number of values for %s at %s:%"PRId64"\n",col->hdr_key_src,bcf_seqname(args->hdr,line),(int64_t) line->pos+1);
+    if ( format_is_missing(args,col,tab) ) return 1;
 
+    char needle[] = {':',0};
     int ismpl;
     for (ismpl=0; ismpl<args->nsmpl_annot; ismpl++)
-        args->tmpp[ismpl] = tab->cols[col->icol + ismpl];
-
-    return core_setter_format_str(args,line,col,args->tmpp);
-}
-static int determine_ploidy(int nals, int *vals, int nvals1, uint8_t *smpl, int nsmpl)
-{
-    int i, j, ndip = nals*(nals+1)/2, max_ploidy = 0;
-    for (i=0; i<nsmpl; i++)
     {
-        int *ptr = vals + i*nvals1;
-        int has_value = 0;
-        for (j=0; j<nvals1; j++)
-        {
-            if ( ptr[j]==bcf_int32_vector_end ) break;
-            if ( ptr[j]!=bcf_int32_missing ) has_value = 1;
-        }
-        if ( has_value )
-        {
-            if ( j==ndip )
-            {
-                smpl[i] = 2;
-                max_ploidy = 2;
-            }
-            else if ( j==nals )
-            {
-                smpl[i] = 1;
-                if ( !max_ploidy ) max_ploidy = 1;
-            }
-            else return -j;
-        }
-        else smpl[i] = 0;
+        size_t len;
+        char *rmme = NULL;
+        const char *str = escape_string(tab->cols[col->icol + ismpl],needle,&rmme,&len);
+        args->tmpp[ismpl] = rmme ? rmme : strdup(str);
     }
-    return max_ploidy;
+    int ret = core_setter_format_str(args,line,col,args->tmpp);
+    for (ismpl=0; ismpl<args->nsmpl_annot; ismpl++) free(args->tmpp[ismpl]);
+    return ret;
 }
+#define DEFINE_DETERMINE_PLOIDY(NAME, TYPE, IS_MISSING, IS_VECTOR_END)         \
+static int NAME(int nals, TYPE *vals, int nvals1, uint8_t *smpl, int nsmpl)    \
+{                                                                              \
+    int i, j, ndip = nals*(nals+1)/2, max_ploidy = 0;                          \
+    for (i=0; i<nsmpl; i++)                                                    \
+    {                                                                          \
+        TYPE *ptr = vals + i*nvals1;                                           \
+        int has_value = 0;                                                     \
+        for (j=0; j<nvals1; j++)                                               \
+        {                                                                      \
+            if ( IS_VECTOR_END(ptr[j]) ) break;                                \
+            if ( !IS_MISSING(ptr[j]) ) has_value = 1;                          \
+        }                                                                      \
+        if ( has_value )                                                       \
+        {                                                                      \
+            if ( j==ndip )                                                     \
+            {                                                                  \
+                smpl[i] = 2;                                                   \
+                max_ploidy = 2;                                                \
+            }                                                                  \
+            else if ( j==nals )                                                \
+            {                                                                  \
+                smpl[i] = 1;                                                   \
+                if ( !max_ploidy ) max_ploidy = 1;                             \
+            }                                                                  \
+            else return -j;                                                    \
+        }                                                                      \
+        else smpl[i] = 0;                                                      \
+    }                                                                          \
+    return max_ploidy;                                                         \
+}
+
+#define INT32_IS_MISSING(x)    ((x) == bcf_int32_missing)
+#define INT32_IS_VECTOR_END(x) ((x) == bcf_int32_vector_end)
+
+#define FLOAT_IS_MISSING(x)    bcf_float_is_missing(x)
+#define FLOAT_IS_VECTOR_END(x) bcf_float_is_vector_end(x)
+
+DEFINE_DETERMINE_PLOIDY(determine_ploidy_int32, int32_t, INT32_IS_MISSING, INT32_IS_VECTOR_END)
+DEFINE_DETERMINE_PLOIDY(determine_ploidy_float, float,   FLOAT_IS_MISSING, FLOAT_IS_VECTOR_END)
+
 static int vcf_setter_format_int(args_t *args, bcf1_t *line, annot_col_t *col, void *data)
 {
     bcf1_t *rec = (bcf1_t*) data;
@@ -1781,10 +1911,10 @@ static int vcf_setter_format_int(args_t *args, bcf1_t *line, annot_col_t *col, v
             args->src_smpl_pld = (uint8_t*) malloc(nsmpl_src);
             args->dst_smpl_pld = (uint8_t*) malloc(nsmpl_dst);
         }
-        int pld_src = determine_ploidy(rec->n_allele, args->tmpi, nsrc1, args->src_smpl_pld, nsmpl_src);
+        int pld_src = determine_ploidy_int32(rec->n_allele, args->tmpi, nsrc1, args->src_smpl_pld, nsmpl_src);
         if ( pld_src<0 )
             error("Unexpected number of %s values (%d) for %d alleles at %s:%"PRId64"\n", col->hdr_key_src,-pld_src, rec->n_allele, bcf_seqname(bcf_sr_get_header(args->files,1),rec),(int64_t) rec->pos+1);
-        int pld_dst = determine_ploidy(line->n_allele, args->tmpi2, ndst1, args->dst_smpl_pld, nsmpl_dst);
+        int pld_dst = determine_ploidy_int32(line->n_allele, args->tmpi2, ndst1, args->dst_smpl_pld, nsmpl_dst);
         if ( pld_dst<0 )
             error("Unexpected number of %s values (%d) for %d alleles at %s:%"PRId64"\n", col->hdr_key_src,-pld_dst, line->n_allele, bcf_seqname(args->hdr,line),(int64_t) line->pos+1);
 
@@ -1888,10 +2018,10 @@ static int vcf_setter_format_real(args_t *args, bcf1_t *line, annot_col_t *col, 
             args->src_smpl_pld = (uint8_t*) malloc(nsmpl_src);
             args->dst_smpl_pld = (uint8_t*) malloc(nsmpl_dst);
         }
-        int pld_src = determine_ploidy(rec->n_allele, args->tmpi, nsrc1, args->src_smpl_pld, nsmpl_src);
+        int pld_src = determine_ploidy_float(rec->n_allele, args->tmpf, nsrc1, args->src_smpl_pld, nsmpl_src);
         if ( pld_src<0 )
             error("Unexpected number of %s values (%d) for %d alleles at %s:%"PRId64"\n", col->hdr_key_src,-pld_src, rec->n_allele, bcf_seqname(bcf_sr_get_header(args->files,1),rec),(int64_t) rec->pos+1);
-        int pld_dst = determine_ploidy(line->n_allele, args->tmpi2, ndst1, args->dst_smpl_pld, nsmpl_dst);
+        int pld_dst = determine_ploidy_float(line->n_allele, args->tmpf2, ndst1, args->dst_smpl_pld, nsmpl_dst);
         if ( pld_dst<0 )
             error("Unexpected number of %s values (%d) for %d alleles at %s:%"PRId64"\n", col->hdr_key_src,-pld_dst, line->n_allele, bcf_seqname(args->hdr,line),(int64_t) line->pos+1);
 
@@ -2030,8 +2160,14 @@ static int init_sample_map(args_t *args, bcf_hdr_t *src, bcf_hdr_t *dst)
     {
         args->nsmpl_annot = bcf_hdr_nsamples(dst);
 
-        // tab annotation file, expecting that all samples are present: sample map not needed
-        if ( !src ) return 0;
+        // Use the same replacement logic for tabular annotations with and without -s.
+        if ( !src )
+        {
+            args->nsample_map = bcf_hdr_nsamples(dst);
+            args->sample_map = (int*) malloc(sizeof(int)*args->nsample_map);
+            for (i=0; i<args->nsample_map; i++) args->sample_map[i] = i;
+            return 0;
+        }
 
         int nmatch = 0;
         for (i=0; i<bcf_hdr_nsamples(src); i++)
@@ -2164,7 +2300,8 @@ static char *set_replace_mode(char *ss, int *replace)
         else break;
         ss++;
     }
-    if ( !mode ) mode = REPLACE_ALL;
+    // Carrying missing values is independent of which destination values to replace.
+    if ( !(mode & (REPLACE_MISSING|REPLACE_NON_MISSING|SET_OR_APPEND)) ) mode |= REPLACE_ALL;
 // is exactly one bit set?
 //    if ( mode && !(mode && ((mode & mode-1) == 0)) )
     *replace = mode;
@@ -2185,12 +2322,12 @@ static void init_columns(args_t *args)
         for (i=0; i<n; i++)
         {
             char *ptr = str[i];
-            while ( *ptr && !isspace(*ptr) ) ptr++;
+            while ( *ptr && !isspace_c(*ptr) ) ptr++;
             if ( *ptr )
             {
                 *ptr = 0;
                 ptr++;
-                while ( *ptr && isspace(*ptr) ) ptr++;
+                while ( *ptr && isspace_c(*ptr) ) ptr++;
                 if ( *ptr )
                 {
                     if ( args->merge_method_str.l ) kputc(',',&args->merge_method_str);
@@ -2272,7 +2409,7 @@ static void init_columns(args_t *args)
                 col->hdr_key_src = strdup(str.s);
                 col->hdr_key_dst = strdup(str.s);
                 col->replace = replace;
-                if ( args->pair_logic==-1 ) bcf_sr_set_opt(args->files,BCF_SR_PAIR_LOGIC,BCF_SR_PAIR_BOTH_REF);
+                if ( args->pair_logic==-1 ) args->pair_logic = BCF_SR_PAIR_ANY;
             }
             else args->alt_idx = icol;
         }
@@ -2280,7 +2417,6 @@ static void init_columns(args_t *args)
         {
             if ( replace & REPLACE_NON_MISSING ) error("Apologies, the -ID feature has not been implemented yet.\n");
             if ( str.s[0]=='~' ) replace = MATCH_VALUE;
-            if ( args->tgts_is_vcf && (replace & MATCH_VALUE) ) error("todo: -c ~ID with -a VCF?\n");
             args->ncols++; args->cols = (annot_col_t*) realloc(args->cols,sizeof(annot_col_t)*args->ncols);
             annot_col_t *col = &args->cols[args->ncols-1];
             memset(col,0,sizeof(*col));
@@ -2289,7 +2425,11 @@ static void init_columns(args_t *args)
             col->setter = args->tgts_is_vcf ? vcf_setter_id : setter_id;
             col->hdr_key_src = strdup(str.s);
             col->hdr_key_dst = strdup(str.s);
-            if ( replace & MATCH_VALUE ) args->match_id = icol;
+            if ( replace & MATCH_VALUE )
+            {
+                args->match_id = icol;
+                if ( args->tgts_is_vcf ) args->pair_logic = (args->pair_logic==-1) ? BCF_SR_PAIR_ID : args->pair_logic|BCF_SR_PAIR_ID;
+            }
         }
         else if ( !strcasecmp("~INFO/END",str.s) && !args->tgts_is_vcf )
         {
@@ -2367,8 +2507,8 @@ static void init_columns(args_t *args)
                 col->hdr_key_src = strdup(ptr+2);
                 col->hdr_key_dst = strdup(str.s+5);
                 tmp.l = 0;
-                ksprintf(&tmp,"##INFO=<ID=%s,Number=1,Type=String,Description=\"Transferred FILTER column\">",col->hdr_key_dst);
-                bcf_hdr_append(args->hdr_out, tmp.s);
+                ksprintf(&tmp,"##INFO=<ID=%s,Number=.,Type=String,Description=\"Transferred FILTER column\">",col->hdr_key_dst);
+                if ( bcf_hdr_append(args->hdr_out, tmp.s) ) error("[%s:%d] failed to update the header\n",__FILE__,__LINE__);
                 if (bcf_hdr_sync(args->hdr_out) < 0) error_errno("[%s] Failed to update header", __func__);
                 int hdr_id = bcf_hdr_id2int(args->hdr_out, BCF_DT_ID, col->hdr_key_dst);
                 col->number = bcf_hdr_id2length(args->hdr_out,BCF_HL_INFO,hdr_id);
@@ -2400,7 +2540,7 @@ static void init_columns(args_t *args)
                     if ( k<0 ) error("[%s] Failed to parse the header, the ID attribute not found", __func__);
                     tmp.l = 0;
                     bcf_hrec_format(hrec, &tmp);
-                    bcf_hdr_append(args->hdr_out, tmp.s);
+                    if ( bcf_hdr_append(args->hdr_out, tmp.s) ) error("[%s:%d] failed to update the header\n",__FILE__,__LINE__);
                 }
                 if (bcf_hdr_sync(args->hdr_out) < 0)
                     error_errno("[%s] Failed to update header", __func__);
@@ -2434,7 +2574,7 @@ static void init_columns(args_t *args)
                 if ( skip_info && khash_str2int_has_key(skip_info,hrec->vals[k]) ) continue;
                 tmp.l = 0;
                 bcf_hrec_format(hrec, &tmp);
-                bcf_hdr_append(args->hdr_out, tmp.s);
+                if ( bcf_hdr_append(args->hdr_out, tmp.s) ) error("[%s:%d] failed to update the header\n",__FILE__,__LINE__);
                 if (bcf_hdr_sync(args->hdr_out) < 0)
                     error_errno("[%s] Failed to update header", __func__);
                 int hdr_id = bcf_hdr_id2int(args->hdr_out, BCF_DT_ID, hrec->vals[k]);
@@ -2470,7 +2610,7 @@ static void init_columns(args_t *args)
                 if ( skip_fmt && khash_str2int_has_key(skip_fmt,hrec->vals[k]) ) continue;
                 tmp.l = 0;
                 bcf_hrec_format(hrec, &tmp);
-                bcf_hdr_append(args->hdr_out, tmp.s);
+                if ( bcf_hdr_append(args->hdr_out, tmp.s) ) error("[%s:%d] failed to update the header\n",__FILE__,__LINE__);
                 if (bcf_hdr_sync(args->hdr_out) < 0)
                     error_errno("[%s] Failed to update header", __func__);
                 int hdr_id = bcf_hdr_id2int(args->hdr_out, BCF_DT_ID, hrec->vals[k]);
@@ -2518,7 +2658,7 @@ static void init_columns(args_t *args)
                 if ( !hrec ) error("No such annotation \"%s\" in %s\n", key_src,args->targets_fname);
                 tmp.l = 0;
                 bcf_hrec_format_rename(hrec, key_dst, &tmp);
-                bcf_hdr_append(args->hdr_out, tmp.s);
+                if ( bcf_hdr_append(args->hdr_out, tmp.s) ) error("[%s:%d] failed to update the header\n",__FILE__,__LINE__);
                 if (bcf_hdr_sync(args->hdr_out) < 0)
                     error_errno("[%s] Failed to update header", __func__);
             }
@@ -2625,13 +2765,13 @@ static void init_columns(args_t *args)
                     {
                         // transferring ID column into a new INFO tag
                         tmp.l = 0;
-                        ksprintf(&tmp,"##INFO=<ID=%s,Number=1,Type=String,Description=\"Transferred ID column\">",key_dst);
+                        ksprintf(&tmp,"##INFO=<ID=%s,Number=.,Type=String,Description=\"Transferred ID column\">",key_dst);
                     }
                     else if ( !strcasecmp("FILTER",key_src) && !explicit_src_info )
                     {
                         // transferring FILTER column into a new INFO tag
                         tmp.l = 0;
-                        ksprintf(&tmp,"##INFO=<ID=%s,Number=1,Type=String,Description=\"Transferred FILTER column\">",key_dst);
+                        ksprintf(&tmp,"##INFO=<ID=%s,Number=.,Type=String,Description=\"Transferred FILTER column\">",key_dst);
                     }
                     else
                     {
@@ -2651,7 +2791,7 @@ static void init_columns(args_t *args)
                         tmp.l = 0;
                         bcf_hrec_format_rename(hrec, key_dst, &tmp);
                     }
-                    bcf_hdr_append(args->hdr_out, tmp.s);
+                    if ( bcf_hdr_append(args->hdr_out, tmp.s) ) error("[%s:%d] failed to update the header\n",__FILE__,__LINE__);
                     if (bcf_hdr_sync(args->hdr_out) < 0)
                         error_errno("[%s] Failed to update header", __func__);
                     hdr_id = bcf_hdr_id2int(args->hdr_out, BCF_DT_ID, key_dst);
@@ -2719,6 +2859,8 @@ static void init_merge_method(args_t *args)
         args->cols[i].mm_str_hash = NULL;
         args->cols[i].mm_dbl = NULL;
         args->cols[i].mm_dbl_nalloc = args->cols[i].mm_dbl_nused = args->cols[i].mm_dbl_ndat = 0;
+        args->cols[i].mm_cnt = NULL;
+        args->cols[i].mm_cnt_nalloc = 0;
         memset(&args->cols[i].mm_kstr, 0, sizeof(args->cols[i].mm_kstr));
     }
     if ( !args->merge_method_str.l ) return;
@@ -2783,102 +2925,339 @@ static void rename_chrs(args_t *args, char *fname)
 {
     int n, i;
     char **map = hts_readlist(fname, 1, &n);
-    if ( !map ) error("Could not read: %s\n", fname);
+    if ( !map || !n ) error("Could not read chr name mappings: %s\n", fname);
+
+    // Rename the keys in the contig dictionary rather than only the cached hdr->id[] names, otherwise
+    // the next bcf_hdr_sync() restores the old names. To allow swaps (e.g. chrA->chrB and chrB->chrA),
+    // all old keys are removed first and the new keys inserted afterwards; the header is then synced
+    // because kh_put() can rehash the dictionary, invalidating the pointers cached in hdr->id[].
+    bcf_hdr_t *hdr = args->hdr_out;
+    int nctg = hdr->n[BCF_DT_CTG];
+    char **new_name = (char**) calloc(nctg, sizeof(*new_name));
+    if ( nctg && !new_name ) error("Could not allocate memory\n");
     for (i=0; i<n; i++)
     {
         char *ss = map[i];
-        while ( *ss && !isspace(*ss) ) ss++;
+        while ( *ss && !isspace_c(*ss) ) ss++;
         if ( !*ss ) error("Could not parse: %s\n", fname);
         *ss = 0;
-        int rid = bcf_hdr_name2id(args->hdr_out, map[i]);
-        bcf_hrec_t *hrec = bcf_hdr_get_hrec(args->hdr_out, BCF_HL_CTG, "ID", map[i], NULL);
-        if ( !hrec ) continue;  // the sequence not present
+        int rid = bcf_hdr_name2id(hdr, map[i]);
+        if ( rid<0 ) continue;  // the sequence not present
+        ss++;
+        while ( *ss && isspace_c(*ss) ) ss++;
+        if ( !*ss ) error("Missing destination chromosome name in %s\n", fname);
+        char *se = ss;
+        while ( *se && !isspace_c(*se) ) se++;
+        *se = 0;
+        free(new_name[rid]);
+        new_name[rid] = strdup(ss);
+        if ( !new_name[rid] ) error("Failed to allocate memory\n");
+    }
+
+    vdict_t *d = (vdict_t*) hdr->dict[BCF_DT_CTG];
+    bcf_idinfo_t *vals = (bcf_idinfo_t*) calloc(nctg, sizeof(*vals));
+    if ( nctg && !vals ) error("Could not allocate memory\n");
+    for (i=0; i<nctg; i++)
+    {
+        if ( !new_name[i] ) continue;
+        khint_t k = kh_get(vdict, d, hdr->id[BCF_DT_CTG][i].key);
+        assert( k != kh_end(d) );
+        vals[i] = kh_val(d, k);
+        char *old_key = (char*) kh_key(d, k);
+        kh_del(vdict, d, k);
+        free(old_key);
+    }
+    for (i=0; i<nctg; i++)
+    {
+        if ( !new_name[i] ) continue;
+        int ret;
+        khint_t k = kh_put(vdict, d, new_name[i], &ret);
+        if ( ret < 0 ) error("Failed to rename the sequence to %s\n", new_name[i]);
+        if ( ret == 0 ) error("Cannot rename to \"%s\", the sequence already exists in the header\n", new_name[i]);
+        kh_val(d, k) = vals[i];
+
+        bcf_hrec_t *hrec = vals[i].hrec[0];
         int j = bcf_hrec_find_key(hrec, "ID");
         assert( j>=0 );
         free(hrec->vals[j]);
-        ss++;
-        while ( *ss && isspace(*ss) ) ss++;
-        char *se = ss;
-        while ( *se && !isspace(*se) ) se++;
-        *se = 0;
-        hrec->vals[j] = strdup(ss);
-        args->hdr_out->id[BCF_DT_CTG][rid].key = hrec->vals[j];
+        hrec->vals[j] = strdup(new_name[i]);
+        if ( !hrec->vals[j] ) error("Could not allocate memory\n");
     }
+    hdr->dirty = 1;
+    if ( bcf_hdr_sync(hdr) < 0 ) error_errno("[%s] Failed to sync header", __func__);
+
+    free(vals);
+    free(new_name);     // the strings are now owned by the dictionary
     for (i=0; i<n; i++) free(map[i]);
     free(map);
 }
-// Dirty: this relies on bcf_hdr_sync NOT being called
-static int rename_annots_core(args_t *args, char *ori_tag, char *new_tag)
+static int rename_annots_init1(args_t *args, rename_tag_t *map)
 {
-    int type;
-    if ( !strncasecmp("info/",ori_tag,5) ) type = BCF_HL_INFO, ori_tag += 5;
-    else if ( !strncasecmp("format/",ori_tag,7) ) type = BCF_HL_FMT, ori_tag += 7;
-    else if ( !strncasecmp("fmt/",ori_tag,4) ) type = BCF_HL_FMT, ori_tag += 4;
-    else if ( !strncasecmp("filter/",ori_tag,7) ) type = BCF_HL_FLT, ori_tag += 7;
+    map->type = map->old_id = map->new_id = -1;
+    char *ori_tag = map->old_tag;
+    char *new_tag = map->new_tag;
+
+    if ( !strncasecmp("info/",ori_tag,5) ) map->type = BCF_HL_INFO, ori_tag += 5;
+    else if ( !strncasecmp("format/",ori_tag,7) ) map->type = BCF_HL_FMT, ori_tag += 7;
+    else if ( !strncasecmp("fmt/",ori_tag,4) ) map->type = BCF_HL_FMT, ori_tag += 4;
+    else if ( !strncasecmp("filter/",ori_tag,7) ) map->type = BCF_HL_FLT, ori_tag += 7;
     else return -1;
+
     if ( !strncasecmp("info/",new_tag,5) )
     {
-        if ( type != BCF_HL_INFO ) error("Cannot transfer %s to INFO\n", ori_tag);
+        if ( map->type != BCF_HL_INFO ) error("Cannot transfer %s to INFO\n", ori_tag);
         new_tag += 5;
     }
     else if ( !strncasecmp("format/",new_tag,7) )
     {
-        if ( type != BCF_HL_FMT ) error("Cannot transfer %s to FORMAT\n", ori_tag);
+        if ( map->type != BCF_HL_FMT ) error("Cannot transfer %s to FORMAT\n", ori_tag);
         new_tag += 7;
     }
     else if ( !strncasecmp("fmt/",new_tag,4) )
     {
-        if ( type != BCF_HL_FMT ) error("Cannot transfer %s to FORMAT\n", ori_tag);
+        if ( map->type != BCF_HL_FMT ) error("Cannot transfer %s to FORMAT\n", ori_tag);
         new_tag += 4;
     }
     else if ( !strncasecmp("filter/",new_tag,7) )
     {
-        if ( type != BCF_HL_FLT ) error("Cannot transfer %s to FILTER\n", ori_tag);
+        if ( map->type != BCF_HL_FLT ) error("Cannot transfer %s to FILTER\n", ori_tag);
         new_tag += 7;
     }
-    int id = bcf_hdr_id2int(args->hdr_out, BCF_DT_ID, ori_tag);
-    if ( id<0 ) return 1;
-    bcf_hrec_t *hrec = bcf_hdr_get_hrec(args->hdr_out, type, "ID", ori_tag, NULL);
-    if ( !hrec ) return 1;  // the ID attribute not present
-    int j = bcf_hrec_find_key(hrec, "ID");
-    assert( j>=0 );
-    free(hrec->vals[j]);
-    char *ptr = new_tag;
-    while ( *ptr && !isspace(*ptr) ) ptr++;
-    *ptr = 0;
-    hrec->vals[j] = strdup(new_tag);
-    args->hdr_out->id[BCF_DT_ID][id].key = hrec->vals[j];
+    char *rmme;
+    rmme = strdup(ori_tag); free(map->old_tag); map->old_tag = ori_tag = rmme;
+    rmme = strdup(new_tag); free(map->new_tag); map->new_tag = new_tag = rmme;
+    if ( !ori_tag || !new_tag ) error("Failed to allocate memory\n");
+
+    map->old_id = bcf_hdr_id2int(args->hdr_out, BCF_DT_ID, ori_tag);
+    if ( map->old_id < 0 ) return -1;
+
+    bcf_hrec_t *old_hrec = bcf_hdr_get_hrec(args->hdr_out, map->type, "ID", ori_tag, NULL);
+    if ( !old_hrec ) return -1;
+
+    int shared = 0;
+    if ( map->type != BCF_HL_INFO && bcf_hdr_idinfo_exists(args->hdr_out, BCF_HL_INFO, map->old_id) ) shared = 1;
+    if ( map->type != BCF_HL_FMT  && bcf_hdr_idinfo_exists(args->hdr_out, BCF_HL_FMT,  map->old_id) ) shared = 1;
+    if ( map->type != BCF_HL_FLT  && bcf_hdr_idinfo_exists(args->hdr_out, BCF_HL_FLT,  map->old_id) ) shared = 1;
+
+    // The easy case: the original tag name is not shared with other types and the new tag does not exist
+    map->new_id = bcf_hdr_id2int(args->hdr_out, BCF_DT_ID, new_tag);
+    if ( !shared && map->new_id<=0 )
+    {
+        map->new_id = map->old_id;
+
+        int j = bcf_hrec_find_key(old_hrec, "ID");
+        assert( j >= 0 );
+
+        vdict_t *d = (vdict_t*) args->hdr_out->dict[BCF_DT_ID];
+        khint_t k = kh_get(vdict, d, old_hrec->vals[j]);
+        assert( k != kh_end(d) );
+
+        bcf_idinfo_t val = kh_val(d, k);
+        char *old_hrec_key = old_hrec->vals[j];
+        char *old_dict_key = (char*) kh_key(d, k);
+        char *new_dict_key = strdup(new_tag);
+        if ( !new_dict_key ) error("Failed to allocate memory\n");
+
+        kh_del(vdict, d, k);
+        free(old_dict_key);
+
+        int ret;
+        k = kh_put(vdict, d, new_dict_key, &ret);
+        if ( ret < 0 ) error("Failed to rename header key %s to %s\n", old_hrec_key, new_tag);
+        if ( ret == 0 ) error("The tag \"%s\" already exists in the header\n", new_tag);
+
+        kh_val(d, k) = val;
+
+        char *new_hrec_key = strdup(new_tag);
+        if ( !new_hrec_key ) error("Failed to allocate memory\n");
+        free(old_hrec_key);
+        old_hrec->vals[j] = new_hrec_key;
+
+        // kh_put() above can rehash the dictionary, invalidating the value pointers cached in
+        // hdr->id[], and the renamed entry now lives in a different bucket anyway. Sync before
+        // anything (the next iteration, or bcf_update_*() when processing records) reads them.
+        args->hdr_out->dirty = 1;
+        if ( bcf_hdr_sync(args->hdr_out) < 0 ) error_errno("[%s] Failed to sync header", __func__);
+    }
+    else
+    {
+        if ( bcf_hdr_get_hrec(args->hdr_out, map->type, "ID", new_tag, NULL) )
+            error("The tag \"%s/%s\" already exists in the header\n",
+                  map->type==BCF_HL_INFO ? "INFO" : (map->type==BCF_HL_FMT ? "FORMAT" : "FILTER"),
+                  new_tag);
+
+        kstring_t tmp = {0,0,0};
+        if ( bcf_hrec_format(old_hrec, &tmp)<0 ) error("Failed to format header record for %s\n", ori_tag);
+
+        // replace ID=old with ID=new in the formatted header line
+        char *idp = strstr(tmp.s, "ID=");
+        if ( !idp ) error("Malformed header record for %s: %s\n", ori_tag,tmp.s);
+        idp += 3;
+        char *idend = idp;
+        while ( *idend && *idend!=',' && *idend!='>' ) idend++;
+
+        kstring_t out = {0,0,0};
+        kputsn(tmp.s, idp - tmp.s, &out);
+        kputs(new_tag, &out);
+        kputs(idend, &out);
+
+        if ( bcf_hdr_append(args->hdr_out, out.s) ) error("Failed to append renamed header line: %s\n", out.s);
+        if ( bcf_hdr_sync(args->hdr_out) < 0 ) error_errno("[%s] Failed to sync header", __func__);
+
+        map->new_id = bcf_hdr_id2int(args->hdr_out, BCF_DT_ID, new_tag);
+        if ( map->new_id < 0 ) error("Failed to obtain new header ID for %s\n", new_tag);
+
+        bcf_hdr_remove(args->hdr_out, map->type, ori_tag);
+        if ( bcf_hdr_sync(args->hdr_out) < 0 ) error_errno("[%s] Failed to sync header", __func__);
+
+        free(tmp.s);
+        free(out.s);
+    }
     return 0;
 }
-static void rename_annots(args_t *args)
+static void rename_annots_init(args_t *args)
 {
-    int i;
-    if ( args->rename_annots )
+    int i, n;
+    if ( args->rename_annots_file )
     {
-        args->rename_annots_map = hts_readlist(args->rename_annots, 1, &args->rename_annots_nmap);
-        if ( !args->rename_annots_map ) error("Could not read: %s\n", args->rename_annots);
+        char **map = hts_readlist(args->rename_annots_file, 1, &n);
+        if ( !map ) error("Could not read: %s\n", args->rename_annots_file);
+        for (i=0; i<n; i++)
+        {
+            char *ptr = map[i];
+            while ( *ptr && !isspace_c(*ptr) ) ptr++;
+            if ( !*ptr ) error("Could not parse: %s\n", map[i]);
+            char *rmme = ptr++;
+            *rmme = 0;
+            while ( *ptr && isspace_c(*ptr) ) ptr++;
+            if ( !*ptr ) { *rmme = ' '; error("Could not parse: %s\n", map[i]); }   // there is no second column
+            char *new_tag = ptr;
+            while ( *ptr && !isspace_c(*ptr) ) ptr++;
+            *ptr = 0;   // removing trailing spaces
+            rename_annots_push(args, map[i], new_tag);
+            free(map[i]);
+        }
+        free(map);
     }
     for (i=0; i<args->rename_annots_nmap; i++)
     {
-        char *ptr = args->rename_annots_map[i];
-        while ( *ptr && !isspace(*ptr) ) ptr++;
-        if ( !*ptr ) error("Could not parse: %s\n", args->rename_annots_map[i]);
-        char *rmme = ptr;
-        *ptr = 0;
-        ptr++;
-        while ( *ptr && isspace(*ptr) ) ptr++;
-        if ( !*ptr ) { *rmme = ' '; error("Could not parse: %s\n", args->rename_annots_map[i]); }
-        if ( rename_annots_core(args, args->rename_annots_map[i], ptr) < 0 )
-            error("Cannot rename \"%s\" to \"%s\"\n",args->rename_annots_map[i],ptr);
+        rename_tag_t *map = &args->rename_annots_map[i];
+        if ( rename_annots_init1(args, map) < 0 ) error("Cannot rename \"%s\" to \"%s\"\n",map->old_tag,map->new_tag);
     }
 }
 static void rename_annots_push(args_t *args, char *src, char *dst)
 {
-    args->rename_annots_nmap++;
-    args->rename_annots_map = (char**)realloc(args->rename_annots_map,sizeof(*args->rename_annots_map)*args->rename_annots_nmap);
+    int i = args->rename_annots_nmap++;
+    args->rename_annots_map = (rename_tag_t*)realloc(args->rename_annots_map,sizeof(*args->rename_annots_map)*args->rename_annots_nmap);
+    rename_tag_t *tag = &args->rename_annots_map[i];
+    tag->old_tag = strdup(src);
+    tag->new_tag = strdup(dst);
+}
+static inline int bcf_id_inttype(int id)
+{
+    return id < 128 ? BCF_BT_INT8 : id < 32768 ? BCF_BT_INT16 : BCF_BT_INT32;
+}
+static void rename_annots_info(bcf1_t *rec, bcf_info_t *info, int new_id)
+{
+    int old_id = info->key;
+    if ( old_id == new_id || !info->vptr ) { info->key = new_id; return; }
+
+    int old_sz = bcf_id_inttype(old_id);
+    int new_sz = bcf_id_inttype(new_id);
+    uint8_t *p = info->vptr - info->vptr_off;   // INFO: encoded key starts here
+
+    info->key = new_id;
+
+    if ( old_sz == new_sz )
+    {
+        if ( new_sz == BCF_BT_INT8 ) p[1] = (uint8_t)new_id;
+        else if ( new_sz == BCF_BT_INT16 ) i16_to_le(new_id, p + 1);
+        else i32_to_le(new_id, p + 1);
+        return;
+    }
+
     kstring_t str = {0,0,0};
-    ksprintf(&str,"%s %s",src,dst);
-    args->rename_annots_map[ args->rename_annots_nmap - 1 ] = str.s;
+    bcf_enc_int1(&str, new_id);
+    bcf_enc_size(&str, info->len, info->type);
+    uint32_t vptr_off = str.l;
+    kputsn((char*)info->vptr, info->vptr_len, &str);
+
+    if ( info->vptr_free ) free(info->vptr - info->vptr_off);
+    info->vptr_off  = vptr_off;
+    info->vptr      = (uint8_t*)str.s + vptr_off;
+    info->vptr_free = 1;
+    rec->d.shared_dirty |= BCF1_DIRTY_INF;
+}
+
+static void rename_annots_format(bcf1_t *rec, bcf_fmt_t *fmt, int new_id)
+{
+    int old_id = fmt->id;
+    if ( old_id == new_id || !fmt->p ) { fmt->id = new_id; return; }
+
+    int old_sz = bcf_id_inttype(old_id);
+    int new_sz = bcf_id_inttype(new_id);
+    uint8_t *p = fmt->p - fmt->p_off;   // FORMAT: p points to size/type byte
+
+    fmt->id = new_id;
+
+    if ( old_sz == new_sz )
+    {
+        if ( new_sz == BCF_BT_INT8 ) p[1] = (uint8_t)new_id;
+        else if ( new_sz == BCF_BT_INT16 ) i16_to_le(new_id, p + 1);
+        else i32_to_le(new_id, p + 1);
+        return;
+    }
+
+    kstring_t str = {0,0,0};
+    bcf_enc_int1(&str, new_id);
+    bcf_enc_size(&str, fmt->n, fmt->type);
+    uint32_t p_off = str.l;
+    kputsn((char*)fmt->p, fmt->p_len, &str);
+
+    if ( fmt->p_free ) free(fmt->p - fmt->p_off);
+    fmt->p      = (uint8_t*)str.s + p_off;
+    fmt->p_off  = p_off;
+    fmt->p_free = 1;
+    rec->d.indiv_dirty = 1;
+}
+static void rename_annots(args_t *args, bcf1_t *rec)
+{
+    int i, j;
+    for (i = 0; i < args->rename_annots_nmap; i++)
+    {
+        int old_id = args->rename_annots_map[i].old_id;
+        int new_id = args->rename_annots_map[i].new_id;
+
+        if ( old_id==new_id ) continue;
+
+        if (args->rename_annots_map[i].type == BCF_HL_INFO)
+        {
+            bcf_unpack(rec, BCF_UN_INFO);
+            for (j = 0; j < rec->n_info; j++)
+            {
+                if (rec->d.info[j].vptr && rec->d.info[j].key == old_id)
+                    rename_annots_info(rec, &rec->d.info[j], new_id);
+            }
+        }
+        else if (args->rename_annots_map[i].type == BCF_HL_FMT)
+        {
+            bcf_unpack(rec, BCF_UN_FMT);
+            for (j = 0; j < rec->n_fmt; j++)
+            {
+                if (rec->d.fmt[j].p && rec->d.fmt[j].id == old_id)
+                    rename_annots_format(rec, &rec->d.fmt[j], new_id);
+            }
+        }
+        else if (args->rename_annots_map[i].type == BCF_HL_FLT)
+        {
+            bcf_unpack(rec, BCF_UN_FLT);
+            for (j = 0; j < rec->d.n_flt; j++)
+            {
+                if (rec->d.flt[j] == old_id) rec->d.flt[j] = new_id;
+            }
+            rec->d.shared_dirty |= BCF1_DIRTY_FLT;
+        }
+    }
 }
 static void init_filters(args_t *args)
 {
@@ -2956,7 +3335,7 @@ static void init_filters(args_t *args)
 
     if ( !args->n_ext ) return;
 
-    if ( !args->tgts )
+    if ( !args->tgts && !args->tgt_idx )
         error("Error: dynamic variables in -i/-e expressions can be currently used only with tab-delimited file, not with VCF (todo)\n");
 
     // contains external values
@@ -3064,11 +3443,14 @@ static void init_data(args_t *args)
                 args->mark_sites,args->mark_sites_logic==MARK_LISTED?"":"not ",args->mark_sites);
     }
 
+    // Finish header additions before the rename initializers read cached metadata.
     if (args->record_cmd_line) bcf_hdr_append_version(args->hdr_out, args->argc, args->argv, "bcftools_annotate");
+    else if ( bcf_hdr_sync(args->hdr_out) < 0 ) error_errno("[%s] Failed to sync header", __func__);
+
     if ( !args->drop_header )
     {
         if ( args->rename_chrs ) rename_chrs(args, args->rename_chrs);
-        if ( args->rename_annots || args->rename_annots_map ) rename_annots(args);
+        if ( args->rename_annots_file || args->rename_annots_map ) rename_annots_init(args);
 
         char wmode[8];
         set_wmode(wmode,args->output_type,args->output_fname,args->clevel);
@@ -3080,6 +3462,11 @@ static void init_data(args_t *args)
         if ( init_index2(args->out_fh,args->hdr,args->output_fname,
                          &args->index_fn, args->write_index) < 0 )
             error("Error: failed to initialise index for %s\n",args->output_fname);
+    }
+    if ( args->tgts_is_vcf )
+    {
+        if ( args->pair_logic==-1 ) args->pair_logic = BCF_SR_PAIR_SOME;
+        bcf_sr_set_opt(args->files,BCF_SR_PAIR_LOGIC,args->pair_logic);
     }
 }
 
@@ -3104,6 +3491,7 @@ static void destroy_data(args_t *args)
         free(args->cols[i].mm_kstr.s);
         if ( args->cols[i].mm_str_hash ) khash_str2int_destroy_free(args->cols[i].mm_str_hash);
         free(args->cols[i].mm_dbl);
+        free(args->cols[i].mm_cnt);
         free(args->cols[i].ptr);
     }
     free(args->cols);
@@ -3128,7 +3516,11 @@ static void destroy_data(args_t *args)
     }
     if ( args->rename_annots_map )
     {
-        for (i=0; i<args->rename_annots_nmap; i++) free(args->rename_annots_map[i]);
+        for (i=0; i<args->rename_annots_nmap; i++)
+        {
+            free(args->rename_annots_map[i].old_tag);
+            free(args->rename_annots_map[i].new_tag);
+        }
         free(args->rename_annots_map);
     }
     if ( args->tgts ) bcf_sr_regions_destroy(args->tgts);
@@ -3278,58 +3670,6 @@ static int strstr_match(char *a, char *b)
     }
     return 0;
 }
-static int annotate_from_regidx(args_t *args, bcf1_t *line)
-{
-    int j;
-    int has_overlap = 0;
-
-    for (j=0; j<args->ncols; j++) args->cols[j].done = 0;
-    if ( regidx_overlap(args->tgt_idx, bcf_seqname(args->hdr,line),line->pos,line->pos+line->rlen-1, args->tgt_itr) )
-    {
-        hts_pos_t vcf_end = line->pos + line->rlen - 1;
-        while ( regitr_overlap(args->tgt_itr) )
-        {
-            annot_line_t *tmp = &args->alines[0];
-            tmp->rid   = line->rid;
-            tmp->start = args->tgt_itr->beg;
-            tmp->end   = args->tgt_itr->end;
-
-            // Check min overlap
-            int len_ann = tmp->end - tmp->start + 1;
-            int len_vcf = line->rlen;
-            int isec = (tmp->end < vcf_end ? tmp->end : vcf_end) - (tmp->start > line->pos ? tmp->start : line->pos) + 1;
-            assert( isec > 0 );
-            if ( args->min_overlap_ann && args->min_overlap_ann > (float)isec/len_ann ) continue;
-            if ( args->min_overlap_vcf && args->min_overlap_vcf > (float)isec/len_vcf ) continue;
-
-            parse_annot_line(args, regitr_payload(args->tgt_itr,char*), tmp);
-
-            // If a plain BED file is provided and we are asked to just mark overlapping sites, there are
-            // no additional columns. Not sure if there can be any side effects for ill-formatted BED files
-            // with variable number of columns
-            if ( !args->ncols && args->mark_sites ) has_overlap = 1;
-
-            for (j=0; j<args->ncols; j++)
-            {
-                if ( args->cols[j].done==1 ) continue;
-                int ret = args->cols[j].setter(args,line,&args->cols[j],tmp);
-                if ( ret < 0 )
-                    error("fixme: Could not set %s at %s:%"PRId64"\n", args->cols[j].hdr_key_src,bcf_seqname(args->hdr,line),(int64_t) line->pos+1);
-                if ( ret==0 )
-                    args->cols[j].done = 1;
-                has_overlap = 1;
-            }
-        }
-    }
-    for (j=0; j<args->ncols; j++)
-    {
-        if ( args->cols[j].done==1 || args->cols[j].merge_method == MM_FIRST ) continue;
-        if ( !args->cols[j].setter ) continue;
-        if ( args->cols[j].setter(args,line,&args->cols[j],NULL) < 0 )
-            error("fixme: Could not set %s at %s:%"PRId64"\n", args->cols[j].hdr_key_src,bcf_seqname(args->hdr,line),(int64_t) line->pos+1);
-    }
-    return has_overlap;
-}
 static int pass_filter_test_ext(args_t *args, bcf1_t *line, annot_line_t *ann)
 {
     char *tmp;
@@ -3364,6 +3704,65 @@ static int pass_filter_test_ext(args_t *args, bcf1_t *line, annot_line_t *ann)
     int pass = filter_test_ext(args->filter_ext,line,NULL,(const void**)args->ext_ptr);
     if ( args->filter_logic==FLT_EXCLUDE ) pass = pass ? 0 : 1;
     return pass;
+}
+static int annotate_from_regidx(args_t *args, bcf1_t *line)
+{
+    int j;
+    int has_overlap = 0;
+
+    for (j=0; j<args->ncols; j++) args->cols[j].done = 0;
+    if ( regidx_overlap(args->tgt_idx, bcf_seqname(args->hdr,line),line->pos,line->pos+line->rlen-1, args->tgt_itr) )
+    {
+        hts_pos_t vcf_beg = line->pos;
+        hts_pos_t vcf_end = line->pos + line->rlen - 1;
+        while ( regitr_overlap(args->tgt_itr) )
+        {
+            annot_line_t *tmp = &args->alines[0];
+            tmp->rid   = line->rid;
+            tmp->start = args->tgt_itr->beg;
+            tmp->end   = args->tgt_itr->end;
+
+            // Check min overlap
+            int len_ann = tmp->end - tmp->start + 1;
+            int len_vcf = line->rlen;
+            int isec = (tmp->end < vcf_end ? tmp->end : vcf_end) - (tmp->start > vcf_beg ? tmp->start : vcf_beg) + 1;
+            assert( isec > 0 );
+            if ( args->min_overlap_ann && args->min_overlap_ann > (float)isec/len_ann ) continue;
+            if ( args->min_overlap_vcf && args->min_overlap_vcf > (float)isec/len_vcf ) continue;
+
+            parse_annot_line(args, regitr_payload(args->tgt_itr,char*), tmp);
+            if ( args->filter_ext )
+            {
+                if ( !pass_filter_test_ext(args,line,tmp) ) continue;
+                has_overlap = 1;
+            }
+
+            // If a plain BED file is provided and we are asked to just mark overlapping sites, there are
+            // no additional columns. Not sure if there can be any side effects for ill-formatted BED files
+            // with variable number of columns
+            if ( !args->ncols && args->mark_sites ) has_overlap = 1;
+
+            for (j=0; j<args->ncols; j++)
+            {
+                if ( args->cols[j].done==1 ) continue;
+                if ( !args->cols[j].setter ) continue;
+                int ret = args->cols[j].setter(args,line,&args->cols[j],tmp);
+                if ( ret < 0 )
+                    error("fixme: Could not set %s at %s:%"PRId64"\n", args->cols[j].hdr_key_src,bcf_seqname(args->hdr,line),(int64_t) line->pos+1);
+                if ( ret==0 )
+                    args->cols[j].done = 1;
+                has_overlap = 1;
+            }
+        }
+    }
+    for (j=0; j<args->ncols; j++)
+    {
+        if ( args->cols[j].done==1 || args->cols[j].merge_method == MM_FIRST ) continue;
+        if ( !args->cols[j].setter ) continue;
+        if ( args->cols[j].setter(args,line,&args->cols[j],NULL) < 0 )
+            error("fixme: Could not set %s at %s:%"PRId64"\n", args->cols[j].hdr_key_src,bcf_seqname(args->hdr,line),(int64_t) line->pos+1);
+    }
+    return has_overlap;
 }
 static int annotate_from_tab(args_t *args, bcf1_t *line)
 {
@@ -3521,7 +3920,7 @@ static int annotate_from_vcf(args_t *args, bcf1_t *line)
     for (j=0; j<args->ncols; j++)
     {
         if ( !args->cols[j].setter ) continue;
-        if ( args->cols[j].setter(args,line,&args->cols[j],aline) )
+        if ( args->cols[j].setter(args,line,&args->cols[j],aline) < 0 )
             error("fixme: Could not set %s at %s:%"PRId64"\n", args->cols[j].hdr_key_src,bcf_seqname(args->hdr,line),(int64_t) line->pos+1);
     }
     return 1;
@@ -3532,7 +3931,7 @@ static int annotate_from_self(args_t *args, bcf1_t *line)
     for (j=0; j<args->ncols; j++)
     {
         if ( !args->cols[j].setter ) continue;
-        if ( args->cols[j].setter(args,line,&args->cols[j],NULL) )
+        if ( args->cols[j].setter(args,line,&args->cols[j],NULL) < 0 )
             error("fixme: Could not set %s at %s:%"PRId64"\n", args->cols[j].hdr_key_src,bcf_seqname(args->hdr,line),(int64_t) line->pos+1);
     }
     return 0;
@@ -3544,6 +3943,9 @@ static int annotate_line(args_t *args, bcf1_t *line)
     int i;
     for (i=0; i<args->nrm; i++)
         args->rm[i].handler(args, line, &args->rm[i]);
+
+    if ( args->rename_annots_map )
+        rename_annots(args,line);
 
     int has_overlap = 0;
     if ( args->tgt_idx )
@@ -3609,7 +4011,7 @@ static void usage(args_t *args)
     fprintf(stderr, "       --no-version                Do not append version and command line to the header\n");
     fprintf(stderr, "   -o, --output FILE               Write output to a file [standard output]\n");
     fprintf(stderr, "   -O, --output-type u|b|v|z[0-9]  u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v]\n");
-    fprintf(stderr, "       --pair-logic STR            Matching records by <snps|indels|both|all|some|exact>, see man page for details [some]\n");
+    fprintf(stderr, "       --pair-logic STR            Matching records by <snps|indels|both|all|some|exact|id>, see man page for details [some]\n");
     fprintf(stderr, "   -r, --regions REGION            Restrict to comma-separated list of regions\n");
     fprintf(stderr, "   -R, --regions-file FILE         Restrict to regions listed in FILE\n");
     fprintf(stderr, "       --regions-overlap 0|1|2     Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1]\n");
@@ -3620,6 +4022,7 @@ static void usage(args_t *args)
     fprintf(stderr, "       --single-overlaps           Keep memory low by avoiding complexities arising from handling multiple overlapping intervals\n");
     fprintf(stderr, "   -x, --remove LIST               List of annotations (e.g. ID,INFO/DP,FORMAT/DP,FILTER) to remove (or keep with \"^\" prefix). See man page for details\n");
     fprintf(stderr, "       --threads INT               Number of extra output compression threads [0]\n");
+    fprintf(stderr, "   -v, --verbosity INT             Verbosity level\n");
     fprintf(stderr, "   -W, --write-index[=FMT]         Automatically index the output files [off]\n");
     fprintf(stderr, "\n");
     fprintf(stderr, "Examples:\n");
@@ -3677,13 +4080,17 @@ int main_vcfannotate(int argc, char *argv[])
         {"min-overlap",required_argument,NULL,12},
         {"no-version",no_argument,NULL,8},
         {"force",no_argument,NULL,'f'},
+        {"verbosity",required_argument,NULL,'v'},
         {"write-index",optional_argument,NULL,'W'},
         {NULL,0,NULL,0}
     };
     char *tmp;
-    while ((c = getopt_long(argc, argv, "h:H:?o:O:r:R:a:x:c:C:i:e:S:s:I:m:kl:fW::",loptions,NULL)) >= 0)
+    while ((c = getopt_long(argc, argv, "h:H:?o:O:r:R:a:x:c:C:i:e:S:s:I:m:kl:fW::v:",loptions,NULL)) >= 0)
     {
         switch (c) {
+            case 'v':
+                if ( apply_verbosity(optarg) < 0 ) error("Could not parse argument: --verbosity %s\n", optarg);
+                break;
             case 'f': args->force = 1; break;
             case 'k': args->keep_sites = 1; break;
             case 'm':
@@ -3743,6 +4150,7 @@ int main_vcfannotate(int argc, char *argv[])
                 else if ( !strcmp(optarg,"some") ) args->pair_logic |= BCF_SR_PAIR_SOME;
                 else if ( !strcmp(optarg,"none") ) args->pair_logic = BCF_SR_PAIR_EXACT;
                 else if ( !strcmp(optarg,"exact") ) args->pair_logic = BCF_SR_PAIR_EXACT;
+                else if ( !strcmp(optarg,"id") ) args->pair_logic |= BCF_SR_PAIR_ID;
                 else error("The --pair-logic string \"%s\" not recognised.\n", optarg);
                 break;
             case  3 :
@@ -3752,7 +4160,7 @@ int main_vcfannotate(int argc, char *argv[])
             case  9 : args->n_threads = strtol(optarg, 0, 0); break;
             case  8 : args->record_cmd_line = 0; break;
             case 10 : args->single_overlaps = 1; break;
-            case 11 : args->rename_annots = optarg; break;
+            case 11 : args->rename_annots_file = optarg; break;
             case 12 : args->min_overlap_str = optarg; break;
             case 'W':
                 if (!(args->write_index = write_index_parse(optarg)))
@@ -3788,7 +4196,6 @@ int main_vcfannotate(int argc, char *argv[])
         {
             args->tgts_is_vcf = 1;
             args->files->require_index = 1;
-            bcf_sr_set_opt(args->files,BCF_SR_PAIR_LOGIC,args->pair_logic>=0 ? args->pair_logic : BCF_SR_PAIR_SOME);
             if ( args->min_overlap_str ) error("The --min-overlap option cannot be used when annotating from a VCF\n");
         }
     }
@@ -3796,10 +4203,19 @@ int main_vcfannotate(int argc, char *argv[])
     if ( bcf_sr_set_threads(args->files, args->n_threads)<0 ) error("Failed to create threads\n");
     if ( !bcf_sr_add_reader(args->files, fname) ) error("Failed to read from %s: %s\n", !strcmp("-",fname)?"standard input":fname,bcf_sr_strerror(args->files->errnum));
 
-    static int line_errcode_warned = 0;
+    static int line_errcode_warned = 0, vcf_parse_error_warned = 0;
     init_data(args);
     while ( bcf_sr_next_line(args->files) )
     {
+        if ( args->files->errnum )
+        {
+            if ( !args->force ) error("Error: %s\n", bcf_sr_strerror(args->files->errnum));
+            else if ( !vcf_parse_error_warned )
+            {
+                fprintf(stderr,"Warning: Encountered an error, proceeding only because --force was given.\n");
+                vcf_parse_error_warned = 1;
+            }
+        }
         if ( !bcf_sr_has_line(args->files,0) ) continue;
         bcf1_t *line = bcf_sr_get_line(args->files,0);
         if ( line->errcode )
@@ -3830,6 +4246,7 @@ int main_vcfannotate(int argc, char *argv[])
         if ( args->filter_ext && !args->keep_sites && !keep ) continue;
         if ( bcf_write1(args->out_fh, args->hdr_out, line)!=0 ) error("[%s] Error: failed to write to %s\n", __func__,args->output_fname);
     }
+    if ( args->files->errnum ) error("Error: %s\n", bcf_sr_strerror(args->files->errnum));
     destroy_data(args);
     bcf_sr_destroy(args->files);
     free(args);

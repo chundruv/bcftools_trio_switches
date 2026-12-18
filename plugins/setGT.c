@@ -1,6 +1,6 @@
 /*  plugins/setGT.c -- set gentoypes to given values
 
-    Copyright (C) 2015-2023 Genome Research Ltd.
+    Copyright (C) 2015-2026 Genome Research Ltd.
 
     Author: Petr Danecek <pd3@sanger.ac.uk>
 
@@ -82,10 +82,12 @@ args_t *args = NULL;
 #define GT_CUSTOM   (1<<10)
 #define GT_X_VAF    (1<<11)
 #define GT_RAND     (1<<12)
+#define GT_INVPHASE (1<<13)
 
-#define MINOR_ALLELE -1
-#define MAJOR_ALLELE -2
-#define X_VAF_ALLELE -3
+#define MINOR_ALLELE   -1
+#define MAJOR_ALLELE   -2
+#define X_VAF_ALLELE   -3
+#define MISSING_ALLELE -4
 
 const char *about(void)
 {
@@ -106,7 +108,8 @@ const char *usage(void)
         "       and the new genotype can be one of:\n"
         "           .       .. missing (\".\" or \"./.\", keeps ploidy)\n"
         "           0       .. reference allele (e.g. 0/0 or 0, keeps ploidy)\n"
-        "           c:GT    .. custom genotype (e.g. 0/0, 0, 0/1, m/M, 0/X overrides ploidy)\n"
+        "           c:GT    .. custom genotype (e.g. 0/0, 0, 0/1, m/M, 0/X, ./., .;  overrides ploidy)\n"
+        "           i       .. invert the genotype phase (0|1 becomes 1|0)\n"
         "           m       .. minor (the second most common) allele as determined from INFO/AC or FMT/GT (e.g. 1/1 or 1, keeps ploidy)\n"
         "           M       .. major allele as determined from INFO/AC or FMT/GT (e.g. 1/1 or 1, keeps ploidy)\n"
         "           X       .. allele with bigger read depth as determined from FMT/AD\n"
@@ -159,12 +162,12 @@ void parse_binom_expr(args_t *args, char *str)
     if ( str[1]!=':' ) _parse_binom_expr_error(str);
 
     char *beg = str+2;
-    while ( *beg && isspace(*beg) ) beg++;
+    while ( *beg && isspace_c(*beg) ) beg++;
     if ( !*beg ) _parse_binom_expr_error(str);
     char *end = beg;
     while ( *end )
     {
-        if ( isspace(*end) || *end=='<' || *end=='=' || *end=='>' ) break;
+        if ( isspace_c(*end) || *end=='<' || *end=='=' || *end=='>' ) break;
         end++;
     }
     if ( !*end ) _parse_binom_expr_error(str);
@@ -173,7 +176,7 @@ void parse_binom_expr(args_t *args, char *str)
     int tag_id = bcf_hdr_id2int(args->in_hdr,BCF_DT_ID,args->binom_tag);
     if ( !bcf_hdr_idinfo_exists(args->in_hdr,BCF_HL_FMT,tag_id) ) error("The FORMAT tag \"%s\" is not present in the VCF\n", args->binom_tag);
 
-    while ( *end && isspace(*end) ) end++;
+    while ( *end && isspace_c(*end) ) end++;
     if ( !*end ) _parse_binom_expr_error(str);
 
     if ( !strncmp(end,"<=",2) ) { args->binom_cmp = cmp_le; beg = end+2; }
@@ -184,11 +187,11 @@ void parse_binom_expr(args_t *args, char *str)
     else if ( !strncmp(end,"=",1) ) { args->binom_cmp = cmp_eq; beg = end+1; }
     else _parse_binom_expr_error(str);
 
-    while ( *beg && isspace(*beg) ) beg++;
+    while ( *beg && isspace_c(*beg) ) beg++;
     if ( !*beg ) _parse_binom_expr_error(str);
 
     args->binom_val = strtod(beg, &end);
-    while ( *end && isspace(*end) ) end++;
+    while ( *end && isspace_c(*end) ) end++;
     if ( *end ) _parse_binom_expr_error(str);
 
     args->tgt_mask |= GT_BINOM;
@@ -234,6 +237,7 @@ int init(int argc, char **argv, bcf_hdr_t *in, bcf_hdr_t *out)
                 if ( strchr(optarg,'X') ) args->new_mask |= GT_X_VAF;
                 if ( strchr(optarg,'p') ) args->new_mask |= GT_PHASED;
                 if ( strchr(optarg,'u') ) args->new_mask |= GT_UNPHASED;
+                if ( strchr(optarg,'i') ) args->new_mask |= GT_INVPHASE;
                 if ( !strncmp(optarg,"c:",2) ) { args->new_mask |= GT_CUSTOM; args->custom.gt_str = optarg; }
                 if ( args->new_mask==0 ) error("Unknown parameter to --new-gt: %s\n", optarg);
                 break;
@@ -279,6 +283,7 @@ int init(int argc, char **argv, bcf_hdr_t *in, bcf_hdr_t *out)
             if ( *ptr=='m' ) { allele = MINOR_ALLELE; args->new_mask |= GT_MINOR; }
             else if ( *ptr=='M' ) { allele = MAJOR_ALLELE; args->new_mask |= GT_MAJOR; }
             else if ( *ptr=='X' ) { allele = X_VAF_ALLELE; args->new_mask |= GT_X_VAF; }
+            else if ( *ptr=='.' ) allele = MISSING_ALLELE;
             else if ( *ptr=='/' || *ptr=='|' )
             {
                 if ( !args->custom.ploidy ) error("Could not parse the genotype: %s\n",args->custom.gt_str);
@@ -362,6 +367,21 @@ static inline int unphase_gt(int32_t *ptr, int ngts)
     return changed;
 }
 
+// invert the phase for a single sample, ngts is the ploidy
+static inline int invert_phase_gt(int32_t *ptr, int ngts)
+{
+    int gt;
+    if ( ngts!=2 ) return 0;    // don't invert the phase for sample ploidy != 2
+    if ( ptr[0]==bcf_int32_vector_end || ptr[1]==bcf_int32_vector_end ) return 0;
+    gt = bcf_gt_allele(ptr[1]);
+    if (bcf_gt_is_phased(ptr[1]))
+        ptr[1] = bcf_gt_phased(bcf_gt_allele(ptr[0]));
+    else
+        ptr[1] = bcf_gt_unphased(bcf_gt_allele(ptr[0]));
+    ptr[0] = bcf_gt_unphased(gt);    // first gt doesn't carry the phased flag per BCF specifications
+    return 2;
+}
+
 // sets GT for a single sample, ngts is the ploidy, allele
 static inline int set_gt(int32_t *ptr, int ngts, int allele)
 {
@@ -383,7 +403,8 @@ static inline int set_gt_custom(args_t *args, int32_t *ptr, int ngts, int nals)
     {
         if ( args->custom.gt[i]==MINOR_ALLELE ) new_allele = args->custom.m_allele;
         else if ( args->custom.gt[i]==MAJOR_ALLELE ) new_allele = args->custom.M_allele;
-        else if ( args->custom.gt[i]==X_VAF_ALLELE ) new_allele = args->custom.x_vaf_allele==bcf_gt_missing ? nals : bcf_gt_allele(args->custom.x_vaf_allele);
+        else if ( args->custom.gt[i]==X_VAF_ALLELE ) new_allele = bcf_gt_is_missing(args->custom.x_vaf_allele) ? nals : bcf_gt_allele(args->custom.x_vaf_allele);
+        else if ( args->custom.gt[i]==MISSING_ALLELE ) new_allele = nals; // this is to trigger the `new_allele = bcf_gt_missing` branch below
         else new_allele = args->custom.gt[i];
         if ( new_allele >= nals ) // cannot set, the requested index is bigger than there are alleles in ALT
             new_allele = bcf_gt_missing;
@@ -399,19 +420,6 @@ static inline int set_gt_custom(args_t *args, int32_t *ptr, int ngts, int nals)
         ptr[i++] = bcf_int32_vector_end;
     }
     return changed;
-}
-
-static inline double calc_binom(int na, int nb)
-{
-    if ( na + nb == 0 ) return 1;
-
-    /*
-        kfunc.h implements kf_betai, which is the regularized beta function I_x(a,b) = P(X<=a/(a+b))
-    */
-    double prob = na > nb ? 2*kf_betai(na, nb + 1, 0.5) : 2*kf_betai(nb, na + 1, 0.5);
-    if ( prob > 1 ) prob = 1;
-
-    return prob;
 }
 
 static inline int random_draw(args_t *args)
@@ -500,7 +508,7 @@ bcf1_t *process(bcf1_t *rec)
                 {
                     if ( src[j]==bcf_int32_vector_end ) break;
                     if ( src[j]==bcf_int32_missing  ) continue;
-                    if ( j==0 || src[jmax] < src[j] ) jmax = j;
+                    if ( jmax==-1 || src[jmax] < src[j] ) jmax = j;
                 }
                 *dst = jmax==-1 ? bcf_gt_missing : bcf_gt_unphased(jmax);
                 src += rec->n_allele;
@@ -538,7 +546,7 @@ bcf1_t *process(bcf1_t *rec)
                 error("The sample %s has incorrect number of %s fields at %s:%"PRId64"\n",
                         args->in_hdr->samples[i],args->binom_tag,bcf_seqname(args->in_hdr,rec),(int64_t) rec->pos+1);
 
-            double prob = calc_binom(args->iarr[i*nbinom+ia],args->iarr[i*nbinom+ib]);
+            double prob = calc_binom_two_sided(args->iarr[i*nbinom+ia],args->iarr[i*nbinom+ib],0.5);
             if ( !args->binom_cmp(prob,args->binom_val) ) continue;
             if ( args->tgt_mask&GT_RAND && random_draw(args) ) continue;
 
@@ -553,6 +561,8 @@ bcf1_t *process(bcf1_t *rec)
             }
             else if ( args->new_mask & GT_X_VAF )
                 changed += set_gt(ptr, ngts, args->xarr[i]);
+            else if ( args->new_mask & GT_INVPHASE )
+                changed += invert_phase_gt(ptr, ngts);
             else
                 changed += set_gt(ptr, ngts, args->new_gt);
         }
@@ -594,6 +604,8 @@ bcf1_t *process(bcf1_t *rec)
             }
             else if ( args->new_mask & GT_X_VAF )
                 changed += set_gt(args->gts + i*ngts, ngts, args->xarr[i]);
+            else if ( args->new_mask & GT_INVPHASE )
+                changed += invert_phase_gt(args->gts, ngts);
             else
                 changed += set_gt(args->gts + i*ngts, ngts, args->new_gt);
         }
@@ -613,7 +625,7 @@ bcf1_t *process(bcf1_t *rec)
 
             int do_set = 0;
             if ( args->tgt_mask&GT_ALL ) do_set = 1;
-            else if ( args->tgt_mask&GT_PARTIAL && nmiss ) do_set = 1;
+            else if ( args->tgt_mask&GT_PARTIAL && nmiss>0 && nmiss<ploidy ) do_set = 1;
             else if ( args->tgt_mask&GT_MISSING && ploidy==nmiss ) do_set = 1;
 
             if ( !do_set ) continue;
@@ -630,6 +642,8 @@ bcf1_t *process(bcf1_t *rec)
             }
             else if ( args->new_mask & GT_X_VAF )
                 changed += set_gt(ptr, ngts, args->xarr[i]);
+            else if ( args->new_mask & GT_INVPHASE )
+                changed += invert_phase_gt(ptr, ngts);
             else
                 changed += set_gt(ptr, ngts, args->new_gt);
         }

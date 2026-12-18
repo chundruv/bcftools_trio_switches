@@ -1,6 +1,6 @@
 /* The MIT License
 
-   Copyright (c) 2014-2024 Genome Research Ltd.
+   Copyright (c) 2014-2025 Genome Research Ltd.
 
    Author: Petr Danecek <pd3@sanger.ac.uk>
 
@@ -228,28 +228,45 @@ static void init_data(args_t *args)
     if ( !bcf_sr_add_reader(args->files,args->fname) ) error("Failed to read from %s: %s\n", !strcmp("-",args->fname)?"standard input":args->fname, bcf_sr_strerror(args->files->errnum));
     args->hdr = args->files->readers[0].header;
     args->isample = -1;
-    if ( !args->sample )
-        args->smpl = smpl_ilist_init(args->hdr,NULL,0,SMPL_NONE|SMPL_VERBOSE);
+    if ( args->sample_fname )
+    {
+        args->smpl = smpl_ilist_init(args->hdr,args->sample_fname,1,SMPL_NONE|SMPL_VERBOSE);
+        if ( args->smpl && !args->smpl->n ) error("No matching sample found\n");
+    }
     else if ( args->sample && strcmp("-",args->sample) )
     {
         args->smpl = smpl_ilist_init(args->hdr,args->sample,0,SMPL_NONE|SMPL_VERBOSE);
         if ( args->smpl && !args->smpl->n ) error("No matching sample found\n");
     }
-    else if ( args->sample_fname )
+    else if ( !args->sample )
     {
-        args->smpl = smpl_ilist_init(args->hdr,args->sample_fname,1,SMPL_NONE|SMPL_VERBOSE);
-        if ( args->smpl && !args->smpl->n ) error("No matching sample found\n");
+        args->smpl = smpl_ilist_init(args->hdr,NULL,0,SMPL_NONE|SMPL_VERBOSE);
+        if ( !args->smpl->n )
+        {
+            smpl_ilist_destroy(args->smpl);
+            args->smpl = NULL;
+        }
     }
     if ( args->smpl )
     {
         if ( args->haplotype || args->allele )
         {
-            if ( args->smpl->n > 1 ) error("Too many samples, only one can be used with -H\n");
+            if ( args->smpl->n > 1 ) error("Too many samples, only one can be used with -H; check the -s,-S options\n");
             args->isample = args->smpl->idx[0];
         }
         else
+        {
             args->iupac_GTs = 1;
+            if ( args->smpl->n==1 )
+                fprintf(stderr,"Note: applying IUPAC codes based on FORMAT/GT in sample %s\n",bcf_hdr_int2id(args->hdr,BCF_DT_SAMPLE,args->smpl->idx[0]));
+            else
+                fprintf(stderr,"Note: applying IUPAC codes based on FORMAT/GT in %d samples\n",args->smpl->n);
+        }
     }
+    else if ( args->output_iupac )
+        fprintf(stderr,"Note: applying IUPAC codes based on REF,ALT%s\n",bcf_hdr_nsamples(args->hdr)?", ignoring samples":"");
+    else
+        fprintf(stderr,"Note: applying REF,ALT variants%s\n",bcf_hdr_nsamples(args->hdr)?", ignoring samples":"");
     int i;
     for (i=0; i<args->nmask; i++)
     {
@@ -272,7 +289,6 @@ static void init_data(args_t *args)
         if ( ! args->fp_out ) error("Failed to create %s: %s\n", args->output_fname, strerror(errno));
     }
     else args->fp_out = stdout;
-    if ( args->isample<0 && !args->iupac_GTs ) fprintf(stderr,"Note: the --samples option not given, applying all records regardless of the genotype\n");
     if ( args->filter_str )
         args->filter = filter_init(args->hdr, args->filter_str);
     args->rid = -1;
@@ -323,7 +339,7 @@ static void destroy_data(args_t *args)
 static void init_region(args_t *args, char *line)
 {
     char *ss, *se = line;
-    while ( *se && !isspace(*se) && *se!=':' ) se++;
+    while ( *se && !isspace_c(*se) && *se!=':' ) se++;
     hts_pos_t from = 0, to = 0;
     char tmp = 0, *tmp_ptr = NULL;
     if ( *se )
@@ -337,7 +353,7 @@ static void init_region(args_t *args, char *line)
             from--;
             ss = ++se;
             to = strtol(ss,&se,10);
-            if ( ss==se || (*se && !isspace(*se)) ) { from = 0; to = 0; }
+            if ( ss==se || (*se && !isspace_c(*se)) ) { from = 0; to = 0; }
             else to--;
         }
     }
@@ -395,6 +411,7 @@ static bcf1_t **next_vcf_line(args_t *args)
         }
         return &args->files->readers[0].buffer[0];
     }
+    if ( args->files->errnum ) error("Error: %s\n", bcf_sr_strerror(args->files->errnum));
     return NULL;
 }
 static void unread_vcf_line(args_t *args, bcf1_t **rec_ptr)
@@ -414,7 +431,7 @@ static void flush_fa_buffer(args_t *args, int len)
 {
     if ( !args->fa_buf.l ) return;
     int nwr = 0;
-    while ( nwr + 60 <= args->fa_buf.l )
+    while ( nwr + 60 <= args->fa_buf.l && (!len || args->fa_ori_pos + nwr + 60 < args->fa_frz_pos) )
     {
         if ( fwrite(args->fa_buf.s+nwr,1,60,args->fp_out) != 60 ) error("Could not write: %s\n", args->output_fname);
         if ( fwrite("\n",1,1,args->fp_out) != 1 ) error("Could not write: %s\n", args->output_fname);
@@ -446,7 +463,9 @@ static void flush_fa_buffer(args_t *args, int len)
 }
 static void apply_absent(args_t *args, hts_pos_t pos)
 {
-    if ( !args->fa_buf.l || pos <= args->fa_frz_pos + 1 || pos <= args->fa_ori_pos ) return;
+    if ( !args->fa_buf.l ) return;
+    if ( pos <= args->fa_frz_pos + 1 ) return;  // if pos==frz+1, then there is no gap, ie=ib, nothing to fill
+    if ( pos <= args->fa_ori_pos ) return;
 
     int ie = pos && pos - args->fa_ori_pos + args->fa_mod_off < args->fa_buf.l ? pos - args->fa_ori_pos + args->fa_mod_off : args->fa_buf.l;
     int ib = args->fa_frz_mod < 0 ? 0 : args->fa_frz_mod;
@@ -482,9 +501,9 @@ static void mark_ins(char *ref, char *alt, char mark)
 {
     int i, nref = strlen(ref), nalt = strlen(alt);
     if ( mark==TO_LOWER )
-        for (i=nref; i<nalt; i++) alt[i] = tolower(alt[i]);
+        for (i=nref; i<nalt; i++) alt[i] = tolower_c(alt[i]);
     else if ( mark==TO_UPPER )
-        for (i=nref; i<nalt; i++) alt[i] = toupper(alt[i]);
+        for (i=nref; i<nalt; i++) alt[i] = toupper_c(alt[i]);
     else if ( mark )
         for (i=nref; i<nalt; i++) alt[i] = mark;
 }
@@ -495,22 +514,17 @@ static void mark_snv(char *ref, char *alt, char mark)
     if ( mark==TO_LOWER )
     {
         for (i=0; i<n; i++)
-            if ( tolower(ref[i])!=tolower(alt[i]) ) alt[i] = tolower(alt[i]);
+            if ( tolower_c(ref[i])!=tolower_c(alt[i]) ) alt[i] = tolower_c(alt[i]);
     }
     else if ( mark==TO_UPPER)
     {
         for (i=0; i<n; i++)
-            if ( tolower(ref[i])!=tolower(alt[i]) ) alt[i] = toupper(alt[i]);
-    }
-    else if ( mark==TO_UPPER)
-    {
-        for (i=0; i<n; i++)
-            if ( tolower(ref[i])!=tolower(alt[i]) ) alt[i] = toupper(alt[i]);
+            if ( tolower_c(ref[i])!=tolower_c(alt[i]) ) alt[i] = toupper_c(alt[i]);
     }
     else if ( mark )
     {
         for (i=0; i<n; i++)
-            if ( tolower(ref[i])!=tolower(alt[i]) ) alt[i] = mark;
+            if ( tolower_c(ref[i])!=tolower_c(alt[i]) ) alt[i] = mark;
     }
 }
 static void iupac_init(args_t *args, bcf1_t *rec)
@@ -569,7 +583,6 @@ static int iupac_set_allele(args_t *args, bcf1_t *rec)
 static void apply_variant(args_t *args, bcf1_t *rec)
 {
     static int warned_haplotype = 0;
-
     if ( args->absent_allele ) apply_absent(args, rec->pos);
     if ( rec->n_allele==1 && !args->missing_allele && !args->absent_allele ) { return; }
 
@@ -750,16 +763,64 @@ static void apply_variant(args_t *args, bcf1_t *rec)
         if ( args->absent_allele ) freeze_ref(args,rec);
         return;
     }
-    if ( ialt==-1 )
+
+    if ( ialt==-1 ) // missing allele, it can be a single position or an entire gvcf block
     {
-        char alleles[4];
-        alleles[0] = rec->d.allele[0][0];
-        alleles[1] = ',';
-        alleles[2] = args->missing_allele;
-        alleles[3] = 0;
-        bcf_update_alleles_str(args->hdr, rec, alleles);
+        if ( !args->missing_allele ) return;
+
+        // Missing alleles cannot overlap an already applied variant.
+        if ( rec->pos <= args->fa_frz_pos )
+        {
+            fprintf(stderr,"The site %s:%"PRId64" overlaps with another variant, skipping...\n", bcf_seqname(args->hdr,rec),(int64_t)rec->pos+1);
+            return;
+        }
+
+        // Mask the full span of reference blocks and possible deletions.
+        int set_missing = 0;
+        if ( rec->rlen>1 )
+        {
+            if ( bcf_has_variant_types(rec,VCF_REF,bcf_match_exact)>0 ) set_missing = 1;
+            else if ( bcf_has_variant_types(rec,VCF_DEL,bcf_match_overlap)>0 ) set_missing = 1;
+
+            for (j=1; !set_missing && j<rec->n_allele; j++)
+                if ( !strncasecmp(rec->d.allele[j],"<DEL",4) ) set_missing = 1;
+        }
+
+        hts_pos_t pos = rec->pos;
+        hts_pos_t len = set_missing ? rec->rlen : 1;
+        hts_pos_t idx = pos - args->fa_ori_pos + args->fa_mod_off;  // position of the variant within the modified fasta sequence
+
+        // Clip to the available FASTA interval before accessing its buffer.
+        if ( idx<0 )
+        {
+            pos -= idx;
+            len += idx;
+            idx = 0;
+        }
+        if ( len<=0 || idx >= (hts_pos_t)args->fa_buf.l ) return;
+        if ( len > (hts_pos_t)args->fa_buf.l - idx ) len = (hts_pos_t)args->fa_buf.l - idx;
+
+        kstring_t str = {0,0,0};
+        if ( set_missing )
+            kputsn(args->fa_buf.s+idx,len,&str);
+        else
+            kputc(rec->d.allele[0][0],&str);
+        kputc(',',&str);
+        hts_pos_t k;
+        for (k=0; k<len; k++) kputc(args->missing_allele,&str);
+
+        rec->pos = pos;
+        if ( bcf_update_alleles_str(args->hdr,rec,str.s)<0 )
+            error("Could not update alleles at %s:%"PRId64"\n", bcf_seqname(args->hdr,rec),(int64_t)rec->pos+1);
+        free(str.s);
+
+        // Use exactly the span represented by the replacement alleles.
+        rec->rlen = len;
         ialt = 1;
     }
+
+    // An explicit sequence ALT replaces the REF
+    if ( ialt>0 && rec->d.allele[ialt][0]!='<' ) rec->rlen = strlen(rec->d.allele[0]);
 
     // For some variant types POS+REF refer to the base *before* the event; in such case set trim_beg
     int trim_beg = 0;
@@ -778,9 +839,28 @@ static void apply_variant(args_t *args, bcf1_t *rec)
         trim_beg = 1;
         var_len  = 1 - rec->rlen;
     }
-    else if ( (var_type & VCF_OTHER) && !strncasecmp(rec->d.allele[ialt],"<INS",4) ) trim_beg = 1;
+    else if ( var_type & VCF_OTHER )
+    {
+        if ( !strncasecmp(rec->d.allele[ialt],"<INS",4) ) trim_beg = 1;
+        //else if ( !strncasecmp(rec->d.allele[ialt],"<DEL",4) ) trim_beg = 1;
+    }
 
     // Overlapping variant?
+    if ( ialt==0 && rec->pos <= args->fa_frz_pos && rec->pos + rec->rlen - 1 > args->fa_frz_pos )
+    {
+        // Applying the reference allele which overlaps a previous deletion. If we are here, it
+        // means it goes beyond the freezed position, hence the record can be trimmed and moved
+        // forward
+        int ntrim = args->fa_frz_pos - rec->pos + 1;
+        int nref  = strlen(rec->d.allele[0]);
+        if ( ntrim >= nref )
+            error("Error: failed to trim overlapping variant at %s:%"PRId64", ntrim=%d >= nref=%d. Is the VCF normalized?\n",
+                bcf_seqname(args->hdr,rec),(int64_t)rec->pos+1,ntrim,nref);
+        rec->pos  += ntrim;
+        rec->rlen -= ntrim;
+        memmove(rec->d.allele[0],rec->d.allele[0]+ntrim,nref-ntrim);
+        rec->d.allele[0][nref-ntrim] = 0;
+    }
     if ( rec->pos <= args->fa_frz_pos )
     {
         // Can be still OK iff this is an insertion (and which does not follow another insertion, see #888).
@@ -795,7 +875,6 @@ static void apply_variant(args_t *args, bcf1_t *rec)
             fprintf(stderr,"The site %s:%"PRId64" overlaps with another variant, skipping...\n", bcf_seqname(args->hdr,rec),(int64_t) rec->pos+1);
             return;
         }
-
     }
 
     char *ref_allele = rec->d.allele[0];
@@ -814,7 +893,6 @@ static void apply_variant(args_t *args, bcf1_t *rec)
         }
         else if ( strlen(ref_allele) < -idx )   // the ref allele is shorter but overlaps the fa sequence? This should never happen
         {
-            assert(0);
             fprintf(stderr,"Warning: ignoring overlapping variant starting at %s:%"PRId64"\n", bcf_seqname(args->hdr,rec),(int64_t) rec->pos+1);
             return;
         }
@@ -848,8 +926,9 @@ static void apply_variant(args_t *args, bcf1_t *rec)
             }
         }
     }
-    if ( idx>0 && idx>=args->fa_buf.l )
-        error("FIXME: %s:%"PRId64" .. idx=%d, ori_pos=%d, len=%"PRIu64", off=%d\n",bcf_seqname(args->hdr,rec),(int64_t) rec->pos+1,idx,args->fa_ori_pos,(uint64_t)args->fa_buf.l,args->fa_mod_off);
+
+    // the variant is beyond the available fasta sequence
+    if ( idx>0 && idx>=args->fa_buf.l ) return;
 
     // sanity check the reference base
     if ( alt_allele[0]=='<' )
@@ -899,7 +978,7 @@ static void apply_variant(args_t *args, bcf1_t *rec)
         // one base overlap
 
         int fail = 1;
-        if ( args->prev_base_pos==rec->pos && toupper(ref_allele[0])==toupper(args->prev_base) )
+        if ( args->prev_base_pos==rec->pos && toupper_c(ref_allele[0])==toupper_c(args->prev_base) )
         {
             if ( rec->rlen==1 ) fail = 0;
             else if ( !strncasecmp(ref_allele+1,args->fa_buf.s+idx+1,rec->rlen-1) ) fail = 0;
@@ -948,11 +1027,11 @@ static void apply_variant(args_t *args, bcf1_t *rec)
     }
 
     int safe_idx = idx<0 ? 0 : idx; // idx can be negative in case of overlapping deletion
-    args->fa_case = toupper(args->fa_buf.s[safe_idx])==args->fa_buf.s[safe_idx] ? TO_UPPER : TO_LOWER;
+    args->fa_case = toupper_c(args->fa_buf.s[safe_idx])==args->fa_buf.s[safe_idx] ? TO_UPPER : TO_LOWER;
     if ( args->fa_case==TO_UPPER )
-        for (i=0; i<alen; i++) alt_allele[i] = toupper(alt_allele[i]);
+        for (i=0; i<alen; i++) alt_allele[i] = toupper_c(alt_allele[i]);
     else
-        for (i=0; i<alen; i++) alt_allele[i] = tolower(alt_allele[i]);
+        for (i=0; i<alen; i++) alt_allele[i] = tolower_c(alt_allele[i]);
 
     if ( args->mark_ins && len_diff>0 )
         mark_ins(ref_allele, alt_allele, args->mark_ins);
@@ -962,7 +1041,9 @@ static void apply_variant(args_t *args, bcf1_t *rec)
     if ( len_diff <= 0 )
     {
         // deletion or same size event
-        assert( args->fa_buf.l >= idx+rec->rlen );
+        if ( args->fa_buf.l < idx+rec->rlen )
+            error("Error: fasta buffer too short at %s:%"PRId64" (buf length %zu, need %"PRId64"). Is the reference fasta correct?\n",
+                bcf_seqname(args->hdr,rec),(int64_t)rec->pos+1,(size_t)args->fa_buf.l,(int64_t)(idx+rec->rlen));
         args->prev_base = args->fa_buf.s[idx+rec->rlen-1];
         args->prev_base_pos = rec->pos + rec->rlen - 1;
         args->prev_is_insert = 0;
@@ -983,7 +1064,7 @@ static void apply_variant(args_t *args, bcf1_t *rec)
         ks_resize(&args->fa_buf, args->fa_buf.l + len_diff);
         memmove(args->fa_buf.s + idx + rec->rlen + len_diff, args->fa_buf.s + idx + rec->rlen, args->fa_buf.l - idx - rec->rlen);
 
-        // This can get tricky, make sure the bases unchanged by the insertion do not overwrite preceeding variants.
+        // This can get tricky, make sure the bases unchanged by the insertion do not overwrite preceding variants.
         // For example, here we want to get TAA:
         //      POS REF ALT
         //      1   C   T
@@ -1036,9 +1117,9 @@ static void mask_region(args_t *args, char *seq, int len)
             if ( idx_start < 0 ) idx_start = 0;
             if ( idx_end >= len ) idx_end = len - 1;
             if ( mask->with==MASK_UC )
-                for (j=idx_start; j<=idx_end; j++) seq[j] = toupper(seq[j]);
+                for (j=idx_start; j<=idx_end; j++) seq[j] = toupper_c(seq[j]);
             else if ( mask->with==MASK_LC )
-                for (j=idx_start; j<=idx_end; j++) seq[j] = tolower(seq[j]);
+                for (j=idx_start; j<=idx_end; j++) seq[j] = tolower_c(seq[j]);
             else
                 for (j=idx_start; j<=idx_end; j++) seq[j] = mask->with;
         }
@@ -1050,7 +1131,7 @@ static void consensus(args_t *args)
     BGZF *fasta = bgzf_open(args->ref_fname, "r");
     if ( !fasta ) error("Error reading %s\n", args->ref_fname);
     kstring_t str = {0,0,0};
-    while ( bgzf_getline(fasta, '\n', &str) > 0 )
+    while ( bgzf_getline(fasta, '\n', &str) >= 0 )
     {
         if ( str.s[0]=='>' )
         {
@@ -1080,7 +1161,7 @@ static void consensus(args_t *args)
         args->fa_src_pos += str.l;
 
         // determine if uppercase or lowercase is used in this fasta file
-        if ( args->fa_case==-1 ) args->fa_case = toupper(str.s[0])==str.s[0] ? 1 : 0;
+        if ( args->fa_case==-1 ) args->fa_case = toupper_c(str.s[0])==str.s[0] ? 1 : 0;
 
         if ( args->mask ) mask_region(args, str.s, str.l);
         kputs(str.s, &args->fa_buf);
@@ -1174,6 +1255,7 @@ static void usage(args_t *args)
     fprintf(stderr, "        --regions-overlap 0|1|2    Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1]\n");
     fprintf(stderr, "    -s, --samples LIST             Comma-separated list of samples to include, \"-\" to ignore samples and use REF,ALT\n");
     fprintf(stderr, "    -S, --samples-file FILE        File of samples to include\n");
+    fprintf(stderr, "    -v, --verbosity INT            Verbosity level\n");
     fprintf(stderr, "Examples:\n");
     fprintf(stderr, "   # Get the consensus for one region. The fasta header lines are then expected\n");
     fprintf(stderr, "   # in the form \">chr:from-to\".\n");
@@ -1211,13 +1293,17 @@ int main_consensus(int argc, char *argv[])
         {"chain",1,0,'c'},
         {"prefix",required_argument,0,'p'},
         {"regions-overlap",required_argument,0,5},
+        {"verbosity",required_argument,NULL,'v'},
         {0,0,0,0}
     };
     int c;
-    while ((c = getopt_long(argc, argv, "h?s:S:1Ii:e:H:f:o:m:c:M:p:a:",loptions,NULL)) >= 0)
+    while ((c = getopt_long(argc, argv, "h?s:S:1Ii:e:H:f:o:m:c:M:p:a:v:",loptions,NULL)) >= 0)
     {
         switch (c)
         {
+            case 'v':
+                if ( apply_verbosity(optarg) < 0 ) error("Could not parse argument: --verbosity %s\n", optarg);
+                break;
             case  1 : args->mark_del = optarg[0]; break;
             case  2 :
                 if ( !strcasecmp(optarg,"uc") ) args->mark_ins = TO_UPPER;

@@ -1,5 +1,5 @@
 /*
-    Copyright (C) 2017-2023 Genome Research Ltd.
+    Copyright (C) 2017-2026 Genome Research Ltd.
 
     Author: Petr Danecek <pd3@sanger.ac.uk>
 
@@ -102,6 +102,7 @@ static const char *usage_text(void)
         "   -g, --group-by EXPR             Group gVCF blocks according to the expression\n"
         "   -o, --output FILE               Write gVCF output to the FILE\n"
         "   -O, --output-type u|b|v|z[0-9]  u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v]\n"
+        "   -v, --verbosity INT             Verbosity level\n"
         "   -W, --write-index[=FMT]         Automatically index the output files [off]\n"
         "Examples:\n"
         "   # Compress blocks by GQ and DP. Multiple blocks separated by a semicolon can be defined\n"
@@ -115,7 +116,9 @@ static const char *usage_text(void)
 static void init_groups(args_t *args)
 {
     args->hdr_out = bcf_hdr_dup(args->hdr_in);
-    bcf_hdr_printf(args->hdr_out, "##INFO=<ID=END,Number=1,Type=Integer,Description=\"Stop position of the interval\">");
+    if ( bcf_hdr_printf(args->hdr_out, "##INFO=<ID=END,Number=1,Type=Integer,Description=\"Stop position of the interval\">")<0 )
+        error("Failed to add the INFO/END header line\n");
+    if ( bcf_hdr_sync(args->hdr_out) < 0 ) error("bcf_hdr_sync failed\n");
 
     // avoid nested double quotes in FILTER description
     char *hdr_str = strdup(args->group_by);
@@ -129,7 +132,7 @@ static void init_groups(args_t *args)
     char *rmme_str = strdup(args->group_by), *beg = rmme_str;
     while ( *beg )
     {
-        while ( *beg && isspace(*beg) ) beg++;
+        while ( *beg && isspace_c(*beg) ) beg++;
         if ( !beg ) break;
         char *end = beg;
         while ( *end && *end!=':' ) end++;
@@ -154,8 +157,8 @@ static void init_groups(args_t *args)
         if ( !strcmp(flt,"PASS") ) grp->flt_id = -1;
 
         // remove trailing spaces
-        beg = grp->expr + strlen(grp->expr); while ( beg >= grp->expr && isspace(*beg) ) { *beg = 0; beg--; }
-        beg = grp->expr; while ( *beg && isspace(*beg) ) beg++;
+        beg = grp->expr + strlen(grp->expr); while ( beg >= grp->expr && isspace_c(*beg) ) { *beg = 0; beg--; }
+        beg = grp->expr; while ( *beg && isspace_c(*beg) ) beg++;
 
         grp->flt = strcmp("-",beg) ? filter_init(args->hdr_in, grp->expr) : NULL;
 
@@ -336,14 +339,18 @@ int run(int argc, char **argv)
         {"output",required_argument,NULL,'o'},
         {"output-type",required_argument,NULL,'O'},
         {"write-index",optional_argument,NULL,'W'},
+        {"verbosity",required_argument,NULL,'v'},
         {NULL,0,NULL,0}
     };
     int c;
     char *tmp;
-    while ((c = getopt_long(argc, argv, "vr:R:t:T:o:O:g:i:e:aW::",loptions,NULL)) >= 0)
+    while ((c = getopt_long(argc, argv, "v:r:R:t:T:o:O:g:i:e:aW::",loptions,NULL)) >= 0)
     {
         switch (c)
         {
+            case 'v':
+                if ( apply_verbosity(optarg) < 0 ) error("Could not parse argument: --verbosity %s\n", optarg);
+                break;
             case 'a': args->trim_alts = 1; break;
             case 'e':
                 if ( args->filter_str ) error("Error: only one -i or -e expression can be given, and they cannot be combined\n");

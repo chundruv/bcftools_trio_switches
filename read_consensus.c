@@ -489,7 +489,7 @@ static int select_candidate_variants(read_cns_t *rcns, const char *ref)
     // Find the longest deletion at the query position
     i = rcns->pos - rcns->beg;
     rcns->max_del = 0;
-    for (j=0; j<NI && j<dfreq[i].len[j]; j++)
+    for (j=0; j<NI && dfreq[i].len[j]; j++)
     {
         if ( rcns->max_del < dfreq[i].len[j] ) rcns->max_del = dfreq[i].len[j];
     }
@@ -521,7 +521,7 @@ static int create_haplotype_frequency_spectrum(read_cns_t *rcns)
             }
             else if ( cvar->vtype==ins )
             {
-                int len;
+                int len = 0;
                 ins_freq_t *ifrq = &rcns->ins_freq[cvar->pos - rcns->beg];
                 int iseq = cstate_seek_op_fwd(&cigar, cvar->pos+1, BAM_CINS, &len);
                 if ( iseq==-2 ) break;
@@ -533,7 +533,7 @@ static int create_haplotype_frequency_spectrum(read_cns_t *rcns)
             }
             else if ( cvar->vtype==del )
             {
-                int len;
+                int len = 0;
                 del_freq_t *dfrq = &rcns->del_freq[cvar->pos - rcns->beg];
                 int ret = cstate_seek_op_fwd(&cigar, cvar->pos+1, BAM_CDEL, &len);
                 if ( ret==-2 ) break;

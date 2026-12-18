@@ -1,6 +1,6 @@
 /* The MIT License
 
-   Copyright (c) 2019-2024 Genome Research Ltd.
+   Copyright (c) 2019-2026 Genome Research Ltd.
 
    Author: Petr Danecek <pd3@sanger.ac.uk>
 
@@ -30,6 +30,7 @@
 #include <getopt.h>
 #include <unistd.h>     // for isatty
 #include <inttypes.h>
+#include <assert.h>
 #include <htslib/hts.h>
 #include <htslib/vcf.h>
 #include <htslib/bgzf.h>
@@ -52,6 +53,8 @@
 #define SELECT_TR_WORST     1
 #define SELECT_TR_EXPR      2
 #define SELECT_CSQ_ANY     -1
+#define PRN_CSQ_ALL   0
+#define PRN_CSQ_WORST 1
 
 #define TR_OP_EQ  0   // =
 #define TR_OP_NE  1   // !=
@@ -119,6 +122,7 @@ typedef struct
         *select,        // the --select option
         *column_str,    // the --columns option
         *column_types,  // the --columns-types option
+        *csq_field,     // the --consequence-field option
         *annot_prefix,  // the --annot-prefix option
         *genes_fname,   // the --gene-list option
         *gene_fields_str;   // the --gene-list-fields option
@@ -131,6 +135,7 @@ typedef struct
     int ncols_csq,mcols_csq;    // the number of cols_csq transcripts and the high-water mark
     int min_severity, max_severity;     // ignore consequences outside this severity range
     int drop_sites;                     // the -x, --drop-sites option
+    int prn_csq;                        // one of PRN_CSQ_*
     int select_tr;                      // one of SELECT_TR_*
     select_tr_t tr_expr;                // with SELECT_TR_EXPR, see --select <FIELD><OP><VALUE>
     uint8_t *smpl_pass;                 // for filtering at sample level, used with -f
@@ -154,7 +159,7 @@ args_t args;
 
 const char *about(void)
 {
-    return "Query structured annotations such as INFO/CSQ produced by VEP of INFO/BCSQ produced by bctools/csq.\n";
+    return "Query structured annotations such as INFO/CSQ produced by VEP, BCSQ by bcftools/csq, or ANN by SnpEff.\n";
 }
 
 static const char *default_severity(void)
@@ -162,7 +167,7 @@ static const char *default_severity(void)
     return
         "# Default consequence substrings ordered in ascending order by severity.\n"
         "# Consequences with the same severity can be put on the same line in arbitrary order.\n"
-        "# See also https://m.ensembl.org/info/genome/variation/prediction/predicted_data.htm\n"
+        "# See also https://www.ensembl.org/info/genome/variation/prediction/predicted_data.html\n"
         "intergenic\n"
         "feature_truncation feature_elongation\n"
         "regulatory\n"
@@ -195,6 +200,7 @@ static const char *default_column_types(void)
         //      "CDS_position               Integer\n"
         //      "Protein_position           Integer\n"
         "DISTANCE                   Integer\n"
+        "Distance                   Integer\n"
         "STRAND                     Integer\n"
         "TSL                        Integer\n"
         "GENE_PHENO                 Integer\n"
@@ -215,38 +221,50 @@ static const char *usage_text(void)
 {
     return
         "\n"
-        "About: Query structured annotations such INFO/BCSQ or CSQ created by bcftools/csq or VEP. For more\n"
-        "   more information and pointers see http://samtools.github.io/bcftools/howtos/plugin.split-vep.html\n"
+        "About: Query structured annotations such as INFO/BCSQ produced by bcftools/csq, INFO/CSQ produced by VEP, or\n"
+        "   INFO/ANN produced by SnpEff.\n"
+        "   For more information and pointers see http://samtools.github.io/bcftools/howtos/plugin.split-vep.html\n"
         "Usage: bcftools +split-vep [Plugin Options]\n"
         "Plugin options:\n"
-        "   -a, --annotation STR            INFO annotation to parse, CSQ by default or BCSQ when not present [CSQ]\n"
-        "   -A, --all-fields DELIM          Output all fields replacing the -a tag (\"%CSQ\" by default) in the -f\n"
-        "                                     filtering expression using the output field delimiter DELIM. This can be\n"
-        "                                     \"tab\", \"space\" or an arbitrary string.\n"
+        "   -a, --annotation STR            INFO annotation to parse; auto-detected in precedence order CSQ, BCSQ, ANN\n"
+        "   -A, --all-fields DELIM          Output all fields replacing the selected annotation tag, e.g. %CSQ, %BCSQ or %ANN,\n"
+        "                                     in the -f filtering expression using the field delimiter DELIM. This can be \"tab\",\n"
+        "                                     \"space\" or an arbitrary string.\n"
         "   -c, --columns [LIST|-][:TYPE]   Extract the fields listed either as 0-based indexes or names, \"-\" to extract all\n"
         "                                     fields. See --columns-types for the defaults. Supported types are String/Str,\n"
         "                                     Integer/Int and Float/Real. Unlisted fields are set to String. Existing header\n"
         "                                     definitions will not be overwritten, remove first with `bcftools annotate -x`\n"
         "       --columns-types -|FILE      Pass \"-\" to print the default -c types or FILE to override the presets\n"
+        "       --csq-field STR,            \n"
+        "       --consequence-field STR     Use STR as the consequence field name [Consequence|Annotation]\n"
         "   -d, --duplicate                 Output per transcript/allele consequences on a new line rather rather than\n"
         "                                     as comma-separated fields on a single line\n"
         "   -f, --format STR                Create non-VCF output; similar to `bcftools query -f` but drops lines w/o consequence\n"
         "   -g, --gene-list [+]FILE         Consider only features listed in FILE, or prioritize if FILE is prefixed with \"+\"\n"
-        "       --gene-list-fields LIST     Fields to match against by the -g list, by default gene names [SYMBOL,Gene,gene]\n"
+        "       --gene-list-fields LIST     Fields to match against by the -g list, by default gene names [SYMBOL,Gene,gene,Gene_Name,Gene_ID]\n"
         "   -H, --print-header              Print header, -HH to omit column indices\n"
         "   -l, --list                      Parse the VCF header and list the annotation fields\n"
         "   -p, --annot-prefix STR          Before doing anything else, prepend STR to all CSQ fields to avoid tag name conflicts\n"
-        "   -s, --select TR:CSQ             Select transcripts to extract by type and/or consequence severity. (See also -S and -x.)\n"
-        "                                     TR, transcript:   all,worst,primary,pick,mane,EXPRESSION [all]\n"
-        "                                     CSQ, consequence: any,missense,missense+,etc [any]\n"
-        "                                   Where the transcript EXPRESSION is of the form <FIELD><OPERATOR><VALUE>\n"
-        "                                     FIELD:    field name (e.g. \"CANONICAL\")\n"
-        "                                     OPERATOR: string comparison (=,!=), regex matching (~,!~)\n"
-        "                                     VALUE:    required string value (e.g. \"YES\")\n"
-        "                                   The TR presets are defined as follows\n"
-        "                                     primary:  CANONICAL=YES\n"
-        "                                     pick:     PICK=1\n"
-        "                                     mane:     MANE_SELECT!=\"\"\n"
+        "   -s, --select TR:CSQ[:PRN]       Select transcripts to extract by type and/or consequence severity, see also -S and -x\n"
+        "                                     TR, filter transcripts:   all,worst,primary,pick,mane,EXPRESSION [all]\n"
+        "                                     CSQ, filter consequences: any,missense,missense+,etc [any]\n"
+        "                                     PRN, print consequences:  all,worst [all]\n"
+        "                                   TR transcript selection\n"
+        "                                       all       .. list all transcripts\n"
+        "                                       worst     .. list only one transcript with the worst consequence (see -S)\n"
+        "                                       primary   .. list transcripts marked as CANONICAL=YES\n"
+        "                                       pick      .. as PICK=1\n"
+        "                                       mane      .. as MANE_SELECT!=\"\"\n"
+        "                                     or an EXPRESSION in the form of \"<FIELD><OPERATOR><VALUE>\", where\n"
+        "                                       FIELD     .. field name (e.g. \"CANONICAL\")\n"
+        "                                       OPERATOR  .. string comparison (=,!=), regex matching (~,!~)\n"
+        "                                       VALUE     .. required string value (e.g. \"YES\")\n"
+        "                                   CSQ consequence filtering, selects transcripts by CSQ severity (see \"-S -\")\n"
+        "                                       missense  .. selects only transcripts with a missense variant\n"
+        "                                       missense+ .. transcripts with a missense consequence or more severe\n"
+        "                                   PRN controls what consequences are actually printed\n"
+        "                                       all   .. print all consequences if multiple per transcript (e.g., start_lost&splice_region)\n"
+        "                                       worst .. print the worst consequence per transcript (e.g., start_lost above)\n"
         "   -S, --severity -|FILE           Pass \"-\" to print the default severity scale or FILE to override\n"
         "                                     the default scale\n"
         "   -u, --allow-undef-tags          Print \".\" for undefined tags\n"
@@ -264,6 +282,7 @@ static const char *usage_text(void)
         "   -t, --targets REG               Similar to -r but streams rather than index-jumps\n"
         "   -T, --targets-file FILE         Similar to -R but streams rather than index-jumps\n"
         "       --targets-overlap 0|1|2     Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0]\n"
+        "   -v, --verbosity INT             Verbosity level\n"
         "   -W, --write-index[=FMT]         Automatically index the output files [off]\n"
         "\n"
         "Examples:\n"
@@ -327,7 +346,7 @@ static void expand_csq_expression(args_t *args, kstring_t *str)
     char *ptr = strstr(args->format_str,str->s);
     if ( !ptr ) return;
     char *end = ptr + str->l, tmp = *end;
-    if ( isalnum(tmp) || tmp=='_' || tmp=='.' ) return;
+    if ( isalnum_c(tmp) || tmp=='_' || tmp=='.' ) return;
     *end = 0;
 
     str->l = 0;
@@ -382,11 +401,11 @@ static void init_column2type(args_t *args)
         tmp.l = 0;
         kputc('^',&tmp);
         char *ptr = type[i];
-        while ( *ptr && !isspace(*ptr) ) ptr++;
+        while ( *ptr && !isspace_c(*ptr) ) ptr++;
         if ( !*ptr ) error("Error: failed to parse the column type \"%s\"\n",type[i]);
         kputsn(type[i],ptr-type[i],&tmp);
         kputc('$',&tmp);
-        while ( *ptr && isspace(*ptr) ) ptr++;
+        while ( *ptr && isspace_c(*ptr) ) ptr++;
         if ( !*ptr ) error("Error: failed to parse the column type \"%s\"\n",type[i]);
         args->ncolumn2type++;
         args->column2type = (col2type_t*) realloc(args->column2type,sizeof(*args->column2type)*args->ncolumn2type);
@@ -449,7 +468,7 @@ static int query_has_field(char *fmt, char *field, kstring_t *str)
         ptr = strstr(ptr,str->s);
         if ( !ptr ) return 0;
         end = ptr[str->l];
-        if ( isalnum(end) || end=='_' || end=='.' )
+        if ( isalnum_c(end) || end=='_' || end=='.' )
         {
             ptr++;
             continue;
@@ -535,7 +554,7 @@ static void init_gene_list(args_t *args)
     }
     free(gene);
 
-    if ( !args->gene_fields_str ) args->gene_fields_str = "SYMBOL,Gene,gene";
+    if ( !args->gene_fields_str ) args->gene_fields_str = "SYMBOL,Gene,gene,Gene_Name,Gene_ID";
     gene = hts_readlist(args->gene_fields_str,0,&ngene);
     args->gene_fields = (int*)malloc(ngene*sizeof(*args->gene_fields));
     for (i=0,j=0; i<ngene; i++)
@@ -606,7 +625,7 @@ static void parse_column_str(args_t *args)
         char keep = *ep;
         *ep = 0;
         int type = -1;
-        int idx_beg, idx_end;
+        int idx_beg = 0, idx_end = -1;
         if ( !strcmp("-",bp) )
         {
             kstring_t str = {0,0,0};
@@ -623,7 +642,7 @@ static void parse_column_str(args_t *args)
             // either the original or sanitized version of the tag exists
             idx_end = idx_beg;
         }
-        else if ( (tp=strrchr(bp,':')) )    // notice this requests the last occurence of ':'
+        else if ( (tp=strrchr(bp,':')) )    // notice this requests the last occurrence of ':'
         {
             // there is a colon in the original string, expecting type specification
             *tp = 0;
@@ -696,6 +715,7 @@ static void parse_column_str(args_t *args)
         args->nannot--;
         if ( i==args->nannot ) break;   // the last one is to be skipped, we are done
         memmove(&column[i],&column[i+1],sizeof(*column)*(args->nannot-i));
+        memmove(&types[i],&types[i+1],sizeof(*types)*(args->nannot-i));
         i--;
     }
 
@@ -711,15 +731,13 @@ static void parse_column_str(args_t *args)
         ann->idx = j = column[i];
         ann->field = strdup(args->field[j]);
         ann->tag = strdup(args->field[j]);
-        args->kstr.l = 0;
         const char *type = "String";
         if ( ann->type==BCF_HT_REAL ) type = "Float";
         else if ( ann->type==BCF_HT_INT ) type = "Integer";
         else if ( ann->type==BCF_HT_FLAG ) type = "Flag";
         else if ( ann->type==BCF_HT_STR ) type = "String";
         else if ( ann->type==-1 ) type = get_column_type(args, args->field[j], &ann->type);
-        ksprintf(&args->kstr,"##INFO=<ID=%%s,Number=.,Type=%s,Description=\"The %%s field from INFO/%%s\">",type);
-        bcf_hdr_printf(args->hdr_out, args->kstr.s, ann->tag,ann->field,args->vep_tag);
+        bcf_hdr_printf(args->hdr_out, "##INFO=<ID=%s,Number=.,Type=%s,Description=\"The %s field from INFO/%s\">", ann->tag,type,ann->field,args->vep_tag);
         if ( str.l ) kputc(',',&str);
         kputs(ann->tag,&str);
     }
@@ -810,6 +828,7 @@ void init_select_tr_expr(args_t *args, const char *cnst_expr)
             if ( regcomp(args->tr_expr.regex, args->tr_expr.value, REG_NOSUB) )
                 error("Error: fail to compile the regular expression \"%s\"\n", args->tr_expr.value);
             args->tr_expr.op = TR_OP_RE;
+            break;
         }
         else if ( *ptr=='!' && ptr[1]=='=' )
         {
@@ -845,6 +864,20 @@ void init_select_tr_expr(args_t *args, const char *cnst_expr)
     args->select_tr = SELECT_TR_EXPR;
 }
 
+static void trim_field_name(char *s)
+{
+    // remove trailing/leading white space and quotes
+    char *b = s;
+    while ( *b && (isspace_c(*b) || *b=='\'' || *b=='"') ) b++;
+
+    char *e = b + strlen(b);
+    while ( e > b && (isspace_c(e[-1]) || e[-1]=='\'' || e[-1]=='"') ) e--;
+
+    *e = 0;
+
+    if ( b != s )
+        memmove(s, b, e - b + 1);
+}
 static void init_data(args_t *args)
 {
     args->sr = bcf_sr_init();
@@ -863,44 +896,68 @@ static void init_data(args_t *args)
     args->hdr = bcf_sr_get_header(args->sr,0);
     args->hdr_out = bcf_hdr_dup(args->hdr);
 
-    // Check which one to use: BCSQ or CSQ
+    // Check which one to use: BCSQ (bcftools/csq), CSQ (VEP), ANN (SnpEff)
     if ( !args->vep_tag )
     {
         int has_CSQ  = bcf_hdr_idinfo_exists(args->hdr,BCF_HL_INFO,bcf_hdr_id2int(args->hdr,BCF_DT_ID,"CSQ"));
         int has_BCSQ = bcf_hdr_idinfo_exists(args->hdr,BCF_HL_INFO,bcf_hdr_id2int(args->hdr,BCF_DT_ID,"BCSQ"));
-        if ( has_CSQ && has_BCSQ ) fprintf(stderr,"Warning: both INFO/CSQ and INFO/BCSQ exist, using INFO/CSQ\n");
-        if ( !has_CSQ && !has_BCSQ ) error("Error: Neither INFO/CSQ nor INFO/BCSQ was found in the header\n");
+        int has_ANN  = bcf_hdr_idinfo_exists(args->hdr,BCF_HL_INFO,bcf_hdr_id2int(args->hdr,BCF_DT_ID,"ANN"));
+        if ( has_CSQ + has_BCSQ + has_ANN > 1 )
+            fprintf(stderr,"Warning: multiple default annotation fields exist; the order of precedence is INFO/CSQ, BCSQ, ANN\n");
         if ( has_CSQ ) args->vep_tag = "CSQ";
         else if ( has_BCSQ ) args->vep_tag = "BCSQ";
+        else if ( has_ANN ) args->vep_tag = "ANN";
+        else
+            error("Error: None of the INFO/CSQ, BCSQ, or ANN annotations was found in the header\n");
     }
 
-    // Parse the header CSQ line, must contain Description with "Format: ..." declaration
+    // Parse the header CSQ line, must contain Description with "Format: ..." or "Functional annotations: ..." declaration
     bcf_hrec_t *hrec = bcf_hdr_get_hrec(args->hdr, BCF_HL_INFO, NULL, args->vep_tag, NULL);
     if ( !hrec ) error("The tag INFO/%s not found in the header\n", args->vep_tag);
     int ret = bcf_hrec_find_key(hrec, "Description");
     if ( ret<0 ) error("No \"Description\" field was found for the tag INFO/%s in the header\n", args->vep_tag);
-    char *format = strstr(hrec->vals[ret], "Format: ");
-    if ( !format ) error("Expected \"Format: \" substring in the header INFO/%s/Description, found: %s\n", args->vep_tag,hrec->vals[ret]);
-    format += 8;
-    args->vep_format = strdup(format);
-    char *ep = args->vep_format + strlen(args->vep_format) - 1;
-    if ( *ep=='"' )  *ep = 0;
-    ep = format;
-    while ( *ep )
+    char *format = strstr(hrec->vals[ret], "Format:");
+    if ( format )
     {
-        char *bp = ep;
-        while ( *ep && *ep!='|' && *ep!='"' && *ep!='(' ) ep++; // don't include bracket in "pos(1-based)"
-        char tmp = *ep;
-        *ep = 0;
-        args->nfield++;
-        args->field = (char**)realloc(args->field,args->nfield*sizeof(*args->field));
-        args->field[args->nfield-1] = strdup_annot_prefix(args,bp);
-        if ( !tmp ) break;
-        *ep = tmp;
-        while ( *ep && *ep!='|' ) ep++;     // skip bracket in "pos(1-based)"
-        if ( *ep ) ep++;
+        format += 7;
     }
+    else
+    {
+        format = strstr(hrec->vals[ret], "Functional annotations:");
+        if ( !format ) error("Expected \"Format: \" or \"Functional annotations: \" substring in the header INFO/%s/Description, found: %s\n", args->vep_tag,hrec->vals[ret]);
+        format += 23;
+    }
+
+    args->vep_format = strdup(format);
+    char *vep_parse = strdup(format);
+    char *bp = vep_parse;
+    while ( *bp )
+    {
+        char *ep = strchr(bp, '|');
+        if ( ep ) *ep = 0;
+        trim_field_name(bp);
+        char *paren = strchr(bp, '(');      // pos(1-based) becomes pos
+        if ( paren ) *paren = 0;
+        trim_field_name(bp);
+        if ( *bp )
+        {
+            args->nfield++;
+            args->field = (char **)realloc(args->field, args->nfield * sizeof(*args->field));
+            args->field[args->nfield - 1] = strdup_annot_prefix(args, bp);
+
+            if ( !args->csq_field )
+            {
+                if ( !strcmp(bp,"Consequence") ) args->csq_field = "Consequence";
+                else if ( !strcmp(bp,"Annotation") ) args->csq_field = "Annotation";
+            }
+        }
+        if ( !ep ) break;
+        bp = ep + 1;
+    }
+    free(vep_parse);
     if ( !args->nfield ) error("Could not parse Description of INFO/%s: %s\n", args->vep_tag,hrec->vals[ret]);
+    if ( !args->csq_field )
+        error("Error: Use the --csq-field option, unable to auto-detect consequence field (Consequence or Annotation) in: %s",format);
     args->field2idx = khash_str2int_init();
     int i;
     for (i=0; i<args->nfield; i++)
@@ -928,21 +985,22 @@ static void init_data(args_t *args)
             kputc('\n', &str);
         }
         free(tmp.s);
+        hts_close(fp);
     }
     else
         kputs(default_severity(),&str);
-    ep = str.s;
+    char *ep = str.s;
     while ( *ep )
     {
         if ( *ep=='#' )
         {
-            while ( *ep && *ep!='\n' ) { *ep = tolower(*ep); ep++; }
+            while ( *ep && *ep!='\n' ) { *ep = tolower_c(*ep); ep++; }
             if ( !*ep ) break;
             ep++;
             continue;
         }
         char *bp = ep;
-        while ( *ep && !isspace(*ep) ) { *ep = tolower(*ep); ep++; }
+        while ( *ep && !isspace_c(*ep) ) { *ep = tolower_c(*ep); ep++; }
         char tmp = *ep;
         *ep = 0;
         args->nscale++;
@@ -953,14 +1011,15 @@ static void init_data(args_t *args)
         if ( !tmp ) break;
         if ( tmp=='\n' ) severity++;
         ep++;
-        while ( *ep && isspace(*ep) ) ep++;
+        while ( *ep && isspace_c(*ep) ) ep++;
     }
 
     // Transcript and consequence selection
     if ( !args->select ) args->select = "all:any";
     cols_t *cols = cols_split(args->select, NULL, ':');
     char *sel_tr  = cols->off[0][0] ? cols->off[0] : "all";
-    char *sel_csq = cols->n==2 && cols->off[1][0] ? cols->off[1] : "any";
+    char *sel_csq = cols->n > 1 && cols->off[1][0] ? cols->off[1] : "any";
+    char *prn_csq = cols->n > 2 && cols->off[2][0] ? cols->off[2] : "all";
 
     // ... transcript selection
     if ( !strcasecmp(sel_tr,"all") ) args->select_tr = SELECT_TR_ALL;
@@ -970,26 +1029,35 @@ static void init_data(args_t *args)
     else if ( !strcasecmp(sel_tr,"mane") ) init_select_tr_expr(args,"MANE_SELECT!=\"\"");
     else init_select_tr_expr(args,sel_tr);
 
-    // ... consequence selection
+    // ... transcript selection by consequence severity
     if ( !strcasecmp(sel_csq,"any") ) { args->min_severity = args->max_severity = SELECT_CSQ_ANY; }     // to avoid unnecessary lookups
     else
     {
         int len = strlen(sel_csq);
-        int severity, modifier = '=';
+        int severity = -1, modifier = '=';
         if ( sel_csq[len-1]=='+' ) { modifier = '+'; sel_csq[len-1] = 0; }
         else if ( sel_csq[len-1]=='-' ) { modifier = '-'; sel_csq[len-1] = 0; }
-        if ( khash_str2int_get(args->csq2severity, sel_csq, &severity)!=0 )
+        char *sel_key = strdup(sel_csq);
+        for (i=0; sel_key[i]; i++) sel_key[i] = tolower_c(sel_key[i]);
+        if ( khash_str2int_get(args->csq2severity, sel_key, &severity)!=0 )
             error("Error: the consequence \"%s\" is not recognised. Run \"bcftools +split-vep -S ?\" to see the default list.\n", sel_csq);
+        assert(severity >= 0);
+        free(sel_key);
         if ( modifier=='=' ) { args->min_severity = severity; args->max_severity = severity; }
         else if ( modifier=='+' ) { args->min_severity = severity; args->max_severity = INT_MAX; }
         else if ( modifier=='-' ) { args->min_severity = 0; args->max_severity = severity; }
     }
+
+    // .. consequence printout - everything or only one (worst)?
+    if ( !strcasecmp(prn_csq,"all") ) args->prn_csq = PRN_CSQ_ALL;
+    else if ( !strcasecmp(prn_csq,"worst") ) args->prn_csq = PRN_CSQ_WORST;
+    else error("Error: could not parse \"%s\" in the expression \"%s\"\n",prn_csq,args->select);
     cols_destroy(cols);
 
-    // The "Consequence" column to determine severity for filtering. The name of this column is hardwired for now, both VEP and bt/csq use the same name
-    char *tmp = strdup_annot_prefix(args,"Consequence");
+    // The "Consequence" column to determine severity for filtering
+    char *tmp = strdup_annot_prefix(args,args->csq_field);
     if ( khash_str2int_get(args->field2idx,tmp,&args->csq_idx)!=0 )
-        error("The field \"Consequence\" is not present in INFO/%s: %s\n", args->vep_tag,hrec->vals[ret]);
+        error("The field \"%s\" is not present in INFO/%s: %s\n", args->csq_field,args->vep_tag,hrec->vals[ret]);
     free(tmp);
 
     if ( args->format_str ) parse_format_str(args);    // Text output, e.g. bcftools +split-vep -f '%Consequence\n'
@@ -1018,6 +1086,7 @@ static void init_data(args_t *args)
 }
 static void destroy_data(args_t *args)
 {
+    free(args->all_fields_delim);
     free(args->list_tr);
     if ( args->tr_expr.regex ) regfree(args->tr_expr.regex);
     free(args->tr_expr.regex);
@@ -1070,57 +1139,82 @@ static void list_header(args_t *args)
     for (i=0; i<args->nfield; i++) printf("%d\t%s\n", i,args->field[i]);
 }
 
-static void csq_to_severity(args_t *args, char *csq, int *min_severity, int *max_severity, int exact_match)
+static int csq_term_severity(args_t *args, const char *term)
+{
+    int i, severity = -1;
+    char *key = strdup(term);
+    if ( !key ) error("Error: out of memory\n");
+
+    for (i=0; key[i]; i++)
+        key[i] = tolower_c(key[i]);
+
+    // Exact lookup first. The hash uses string contents, so using a temporary
+    // lowercase key is fine.
+    if ( khash_str2int_get(args->csq2severity, key, &severity)==0 )
+    {
+        free(key);
+        return severity;
+    }
+
+    // Fall back to substring matching against the current severity scale.
+    for (i=0; i<args->nscale; i++)
+        if ( strstr(key,args->scale[i]) ) break;
+
+    int is_known = i < args->nscale ? 1 : 0;
+    if ( is_known )
+    {
+        if ( khash_str2int_get(args->csq2severity, args->scale[i], &severity)!=0 )
+            error("FIXME: failed to look up the consequence \"%s\"\n", args->scale[i]);
+    }
+    else
+        severity = args->nscale + 1;
+
+    // Cache the full lowercase term. Ownership of key is transferred to args->scale, matching the existing lifetime model
+    args->nscale++;
+    args->scale = (char**) realloc(args->scale,args->nscale*sizeof(*args->scale));
+    args->scale[args->nscale-1] = key;
+    khash_str2int_set(args->csq2severity,args->scale[args->nscale-1], severity);
+
+    if ( !is_known )
+        fprintf(stderr, "Note: assigning a (high) severity score to a new consequence, use -S to override: %s -> %d\n", args->scale[args->nscale-1],severity);
+
+    return severity;
+}
+static void csq_to_severity(args_t *args, const char *csq, int *min_severity, int *max_severity, int exact_match)
 {
     *min_severity = INT_MAX;
     *max_severity = -1;
-    char *ep = csq;
+
+    char *tmp_csq = strdup(csq);
+    if ( !tmp_csq ) error("Error: out of memory\n");
+
+    char *ep = tmp_csq;
     while ( *ep )
     {
         char *bp = ep;
-        while ( *ep && *ep!='&' ) { *ep = tolower(*ep); ep++; }
-        char tmp = *ep;
+        while ( *ep && *ep!='&' ) ep++;
+
+        char keep = *ep;
         *ep = 0;
 
-        int i, severity = -1;
-        if ( khash_str2int_get(args->csq2severity, bp, &severity)!=0 )
-        {
-            for (i=0; i<args->nscale; i++)
-                if ( strstr(bp,args->scale[i]) ) break;
+        int severity = csq_term_severity(args, bp);
 
-            if ( i!=args->nscale )
-                khash_str2int_get(args->csq2severity, args->scale[i], &severity);
-            else
-                severity = args->nscale + 1;
-
-            args->nscale++;
-            args->scale = (char**) realloc(args->scale,args->nscale*sizeof(*args->scale));
-            args->scale[args->nscale-1] = strdup(bp);
-            khash_str2int_set(args->csq2severity,args->scale[args->nscale-1], severity);
-            if ( i==args->nscale )
-                fprintf(stderr,"Note: assigning a (high) severity score to a new consequence, use -S to override: %s -> %d\n",args->scale[args->nscale-1],args->nscale);
-
-            if ( khash_str2int_get(args->csq2severity, bp, &severity)!=0 ) error("FIXME: failed to look up the consequence \"%s\"\n", bp);
-        }
         if ( exact_match < 0 )
         {
             if ( *min_severity > severity ) *min_severity = severity;
             if ( *max_severity < severity ) *max_severity = severity;
         }
-        else
+        else if ( severity==exact_match )
         {
-            if ( severity==exact_match )
-            {
-                *min_severity = *max_severity = severity;
-                *ep = tmp;
-                return;
-            }
+            *min_severity = *max_severity = severity;
+            break;
         }
 
-        if ( !tmp ) break;
-        *ep = tmp;
+        if ( !keep ) break;
         ep++;
     }
+
+    free(tmp_csq);
 }
 
 static int csq_severity_pass(args_t *args, char *csq)
@@ -1170,7 +1264,7 @@ static int get_worst_transcript(args_t *args, bcf1_t *rec)
     {
         cols_t *cols_csq = args->cols_csq[i];
         if ( args->csq_idx >= cols_csq->n )
-            error("Too few columns at %s:%"PRId64" .. %d (Consequence) >= %d\n", bcf_seqname(args->hdr,rec),(int64_t) rec->pos+1,args->csq_idx,cols_csq->n);
+            error("Too few columns at %s:%"PRId64" .. %d (%s) >= %d\n", bcf_seqname(args->hdr,rec),(int64_t) rec->pos+1,args->csq_idx,args->csq_field,cols_csq->n);
         char *csq = cols_csq->off[args->csq_idx];
 
         int min, max;
@@ -1348,10 +1442,34 @@ static void restrict_csqs_to_genes(args_t *args)
     args->ncols_csq = nhit;
 }
 
+char *csq_rewrite_worst(args_t *args, char *str)
+{
+    cols_t *tmp = cols_split(str,NULL,'&');
+    char *ret = str;
+    if ( tmp->n > 1 )
+    {
+        // find the consequence with max severity
+        int i, imax = 0, smax = -1;
+        for (i=0; i<tmp->n; i++)
+        {
+            int severity = csq_term_severity(args, tmp->off[i]);
+            if ( smax < severity ) smax = severity, imax = i;
+        }
+
+        // position return string to the most severe csq
+        ret = str + (tmp->off[imax] - tmp->off[0]);
+
+        // if max is not the last one, need to write the null termination byte
+        if ( imax+1 < tmp->n ) str[tmp->off[imax+1] - tmp->off[0] - 1] = 0;
+    }
+    cols_destroy(tmp);
+    return ret;
+}
+
 // Split the VEP annotation by transcript and by field, then check if the number of subfields looks alright.
 // Unfortunately, we cannot enforce the number of subfields to match the header definition because that can
 // be variable: `bcftools csq` outputs different number of fields for different consequence types.
-// So we need to distinguish between this reasonable case and incorrectly formated consequences such
+// So we need to distinguish between this reasonable case and incorrectly formatted consequences such
 // as those reported for LoF_info subfield here https://github.com/Ensembl/ensembl-vep/issues/1351.
 static void split_csq_fields(args_t *args, bcf1_t *rec, int csq_str_len)
 {
@@ -1443,7 +1561,7 @@ static void process_record(args_t *args, bcf1_t *rec)
         i = args->list_tr[ilist];
         cols_t *cols_csq = args->cols_csq[i];
         if ( args->csq_idx >= cols_csq->n )
-            error("Too few columns at %s:%"PRId64" .. %d (Consequence) >= %d\n", bcf_seqname(args->hdr,rec),(int64_t) rec->pos+1,args->csq_idx,cols_csq->n);
+            error("Too few columns at %s:%"PRId64" .. %d (%s) >= %d\n", bcf_seqname(args->hdr,rec),(int64_t) rec->pos+1,args->csq_idx,args->csq_field,cols_csq->n);
 
         char *csq = cols_csq->off[args->csq_idx];
         if ( !csq_severity_pass(args, csq) ) continue;
@@ -1465,7 +1583,13 @@ static void process_record(args_t *args, bcf1_t *rec)
 
             char *ann_str = NULL;
             if ( ann->idx==-1 ) ann_str = args->cols_tr->off[i];
-            else if ( *cols_csq->off[ann->idx] ) ann_str = cols_csq->off[ann->idx];
+            else if ( *cols_csq->off[ann->idx] )
+            {
+                if ( ann->idx==args->csq_idx && args->prn_csq==PRN_CSQ_WORST )
+                    ann_str = csq_rewrite_worst(args, cols_csq->off[ann->idx]);
+                else
+                    ann_str = cols_csq->off[ann->idx];
+            }
             if ( ann_str )
             {
                 annot_append(ann, ann_str);
@@ -1502,13 +1626,15 @@ int run(int argc, char **argv)
     {
         {"drop-sites",no_argument,0,'x'},
         {"keep-sites",no_argument,0,'X'},
-        {"all-fields",no_argument,0,'A'},
+        {"all-fields",required_argument,0,'A'},
         {"duplicate",no_argument,0,'d'},
         {"format",required_argument,0,'f'},
         {"gene-list",required_argument,0,'g'},
         {"gene-list-fields",required_argument,0,5},
         {"annotation",required_argument,0,'a'},
         {"annot-prefix",required_argument,0,'p'},
+        {"csq-field",required_argument,0,6},
+        {"consequence-field",required_argument,0,6},
         {"columns",required_argument,0,'c'},
         {"columns-types",required_argument,0,1},
         {"select",required_argument,0,'s'},
@@ -1527,20 +1653,29 @@ int run(int argc, char **argv)
         {"no-version",no_argument,NULL,2},
         {"allow-undef-tags",no_argument,0,'u'},
         {"write-index",optional_argument,NULL,'W'},
+        {"verbosity",required_argument,NULL,'v'},
         {NULL,0,NULL,0}
     };
     int c, drop_sites = -1;
     char *tmp;
-    while ((c = getopt_long(argc, argv, "o:O:i:e:r:R:t:T:lS:s:c:p:a:f:dA:xXuHg:W::",loptions,NULL)) >= 0)
+    while ((c = getopt_long(argc, argv, "o:O:i:e:r:R:t:T:lS:s:c:p:a:f:dA:xXuHg:W::v:",loptions,NULL)) >= 0)
     {
         switch (c)
         {
+            case 'v':
+                if ( apply_verbosity(optarg) < 0 ) error("Could not parse argument: --verbosity %s\n", optarg);
+                break;
             case  2 : args->record_cmd_line = 0; break;
             case  1 : args->column_types = optarg; break;
             case 'A':
-                if ( !strcasecmp(optarg,"tab") ) args->all_fields_delim = "\t";
-                else if ( !strcasecmp(optarg,"space") ) args->all_fields_delim = " ";
-                else args->all_fields_delim = optarg;
+                if ( !strcasecmp(optarg,"tab") ) args->all_fields_delim = strdup("\t");
+                else if ( !strcasecmp(optarg,"space") ) args->all_fields_delim = strdup(" ");
+                else
+                {
+                    args->all_fields_delim = calloc(strlen(optarg)+2,1);
+                    args->all_fields_delim[0] = '\\';
+                    memcpy(args->all_fields_delim+1,optarg,strlen(optarg));
+                }
                 break;
             case 'H': args->print_header++; break;
             case 'x': drop_sites = 1; break;
@@ -1593,6 +1728,7 @@ int run(int argc, char **argv)
                 if ( args->targets_overlap < 0 ) error("Could not parse: --targets-overlap %s\n",optarg);
                 break;
             case  5 : args->gene_fields_str = optarg; break;
+            case  6 : args->csq_field = optarg; break;
             case 'W':
                 if (!(args->write_index = write_index_parse(optarg)))
                     error("Unsupported index format '%s'\n", optarg);

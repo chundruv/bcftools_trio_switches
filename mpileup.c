@@ -1,6 +1,6 @@
 /*  mpileup.c -- mpileup subcommand. Previously bam_plcmd.c from samtools
 
-    Copyright (C) 2008-2023 Genome Research Ltd.
+    Copyright (C) 2008-2026 Genome Research Ltd.
     Portions copyright (C) 2009-2012 Broad Institute.
 
     Author: Heng Li <lh3@sanger.ac.uk>
@@ -107,6 +107,7 @@ typedef struct {
     char **argv;
     int write_index;
     char *index_fn;
+    progress_t *progress;
 } mplp_conf_t;
 
 typedef struct {
@@ -294,7 +295,7 @@ static int mplp_func(void *data, bam1_t *b)
         else if ((ma->conf->flag&MPLP_NO_ORPHAN) && (b->core.flag&BAM_FPAIRED) && !(b->core.flag&BAM_FPROPER_PAIR)) continue;
 
         return ret;
-    };
+    }
     return ret;
 }
 
@@ -561,6 +562,7 @@ static int mpileup_reg(mplp_conf_t *conf, uint32_t beg, uint32_t end)
 
     while ( (ret=bam_mplp_auto(conf->iter, &tid, &pos, conf->n_plp, conf->plp)) > 0)
     {
+        if ( conf->progress && tid>=0 ) progress_update(conf->progress, hdr->target_name[tid], pos+1);
         if ( pos<beg || pos>end ) continue;
         if ( conf->bed && tid >= 0 )
         {
@@ -612,7 +614,7 @@ static int mpileup_reg(mplp_conf_t *conf, uint32_t beg, uint32_t end)
             }
         }
     }
-    return 0;
+    return ret;
 }
 
 static int mpileup(mplp_conf_t *conf)
@@ -651,9 +653,14 @@ static int mpileup(mplp_conf_t *conf)
                 exit(EXIT_FAILURE);
             }
         }
+        regidx_set(conf->reg,merge_overlaps,1);
         nregs = regidx_nregs(conf->reg);
-        conf->reg_itr = regitr_init(conf->reg);
-        regitr_loop(conf->reg_itr);   // region iterator now positioned at the first region
+        if ( nregs )
+        {
+            // the regions list can be empty, see #2250
+            conf->reg_itr = regitr_init(conf->reg);
+            regitr_loop(conf->reg_itr);   // region iterator now positioned at the first region
+        }
     }
 
     // read the header of each file in the list and initialize data
@@ -699,7 +706,7 @@ static int mpileup(mplp_conf_t *conf)
             i--;
             continue;
         }
-        if (conf->reg) {
+        if (conf->reg && nregs) {
             hts_idx_t *idx = sam_index_load(conf->mplp_data[i]->fp, conf->files[i]);
             if (idx == NULL) {
                 fprintf(stderr, "[%s] fail to load index for %s\n", __func__, conf->files[i]);
@@ -762,20 +769,20 @@ static int mpileup(mplp_conf_t *conf)
     if (conf->record_cmd_line)
     {
         ksprintf(&conf->buf, "##bcftoolsVersion=%s+htslib-%s\n",bcftools_version(),hts_version());
-        bcf_hdr_append(conf->bcf_hdr, conf->buf.s);
+        if ( bcf_hdr_append(conf->bcf_hdr, conf->buf.s) ) error("[%s:%d] failed to update the header\n",__FILE__,__LINE__);
 
         conf->buf.l = 0;
         ksprintf(&conf->buf, "##bcftoolsCommand=mpileup");
         for (i=1; i<conf->argc; i++) ksprintf(&conf->buf, " %s", conf->argv[i]);
         kputc('\n', &conf->buf);
-        bcf_hdr_append(conf->bcf_hdr, conf->buf.s);
+        if ( bcf_hdr_append(conf->bcf_hdr, conf->buf.s) ) error("[%s:%d] failed to update the header\n",__FILE__,__LINE__);
     }
 
     if (conf->fai_fname)
     {
         conf->buf.l = 0;
         ksprintf(&conf->buf, "##reference=file://%s\n", conf->fai_fname);
-        bcf_hdr_append(conf->bcf_hdr, conf->buf.s);
+        if ( bcf_hdr_append(conf->bcf_hdr, conf->buf.s) ) error("[%s:%d] failed to update the header\n",__FILE__,__LINE__);
     }
 
     // Translate BAM @SQ tags to BCF ##contig tags
@@ -784,7 +791,7 @@ static int mpileup(mplp_conf_t *conf)
     {
         conf->buf.l = 0;
         ksprintf(&conf->buf, "##contig=<ID=%s,length=%d>", hdr->target_name[i], hdr->target_len[i]);
-        bcf_hdr_append(conf->bcf_hdr, conf->buf.s);
+        if ( bcf_hdr_append(conf->bcf_hdr, conf->buf.s) ) error("[%s:%d] failed to update the header\n",__FILE__,__LINE__);
     }
     conf->buf.l = 0;
 
@@ -806,8 +813,6 @@ static int mpileup(mplp_conf_t *conf)
         bcf_hdr_append(conf->bcf_hdr,"##INFO=<ID=BQBZ,Number=1,Type=Float,Description=\"Mann-Whitney U-z test of Base Quality Bias (closer to 0 is better)\">");
     if ( conf->fmt_flag&B2B_INFO_MQSBZ )
         bcf_hdr_append(conf->bcf_hdr,"##INFO=<ID=MQSBZ,Number=1,Type=Float,Description=\"Mann-Whitney U-z test of Mapping Quality vs Strand Bias (closer to 0 is better)\">");
-    if ( conf->fmt_flag&B2B_INFO_MIN_PL_SUM )
-        bcf_hdr_append(conf->bcf_hdr,"##INFO=<ID=MIN_PL_SUM,Number=1,Type=Integer,Description=\"Sum of min PLs across all samples before normalization (experimental)\">");
     if ( conf->fmt_flag&B2B_INFO_NM )
         bcf_hdr_append(conf->bcf_hdr,"##INFO=<ID=NM,Number=2,Type=Float,Description=\"Average number of mismatches in ref and alt reads (approximate, experimental, make me localized?)\">");
     if ( conf->fmt_flag&B2B_INFO_NMBZ )
@@ -843,6 +848,8 @@ static int mpileup(mplp_conf_t *conf)
         bcf_hdr_append(conf->bcf_hdr,"##FORMAT=<ID=ADF,Number=R,Type=Integer,Description=\"Allelic depths on the forward strand (high-quality bases)\">");
     if ( conf->fmt_flag&B2B_FMT_ADR )
         bcf_hdr_append(conf->bcf_hdr,"##FORMAT=<ID=ADR,Number=R,Type=Integer,Description=\"Allelic depths on the reverse strand (high-quality bases)\">");
+    if ( conf->fmt_flag&B2B_FMT_QM )
+        bcf_hdr_append(conf->bcf_hdr,"##FORMAT=<ID=QM,Number=R,Type=Integer,Description=\"Phred-score allele quality mean used by `+trio-dnm`\">");
     if ( conf->fmt_flag&B2B_FMT_QS )
         bcf_hdr_append(conf->bcf_hdr,"##FORMAT=<ID=QS,Number=R,Type=Integer,Description=\"Phred-score allele quality sum used by `call -mG` and `+trio-dnm`\">");
     if ( conf->fmt_flag&B2B_INFO_AD )
@@ -909,6 +916,13 @@ static int mpileup(mplp_conf_t *conf)
         }
         if ( conf->fmt_flag&(B2B_INFO_SCR|B2B_FMT_SCR) )
             conf->bc.SCR = (int32_t*) malloc((nsmpl+1)*sizeof(*conf->bc.SCR));
+        if ( conf->fmt_flag & B2B_FMT_QM )
+        {
+            double *tmp = (double*) malloc(nsmpl*B2B_MAX_ALLELES*sizeof(double));
+            conf->bc.QM = (int32_t*) malloc(nsmpl*B2B_MAX_ALLELES*sizeof(int32_t));
+            for (i=0; i<nsmpl; i++)
+                conf->bcr[i].QM = tmp + i*B2B_MAX_ALLELES;
+        }
     }
     int nnmbz = (conf->fmt_flag&B2B_FMT_NMBZ) ? nsmpl + 1 : 1;
     conf->bc.ref_nm = (int32_t*) malloc(sizeof(*conf->bc.ref_nm) * nnmbz * B2B_N_NM);
@@ -925,19 +939,29 @@ static int mpileup(mplp_conf_t *conf)
     // init mpileup
     conf->iter = bam_mplp_init(conf->nfiles, mplp_func, (void**)conf->mplp_data);
     if ( conf->flag & MPLP_SMART_OVERLAPS ) bam_mplp_init_overlaps(conf->iter);
-    fprintf(stderr, "[%s] maximum number of reads per input file set to -d %d\n",  __func__, conf->max_depth);
-    if ( (double)conf->max_depth * conf->nfiles > 1<<20)
-        fprintf(stderr, "Warning: Potential memory hog, up to %.0fM reads in the pileup!\n", (double)conf->max_depth*conf->nfiles);
-    if ( (double)conf->max_depth * conf->nfiles / nsmpl < 250 )
-        fprintf(stderr, "Note: The maximum per-sample depth with -d %d is %.1fx\n", conf->max_depth,(double)conf->max_depth * conf->nfiles / nsmpl);
+    if ( !conf->max_depth )
+    {
+        conf->max_depth = INT_MAX;
+        fprintf(stderr, "[%s] Max depth set to maximum value (%d)\n", __func__, INT_MAX);
+    }
+    else
+    {
+        fprintf(stderr, "[%s] maximum number of reads per input file set to -d %d\n",  __func__, conf->max_depth);
+        if ( (double)conf->max_depth * conf->nfiles > 1<<20)
+            fprintf(stderr, "Warning: Potential memory hog, up to %.0fM reads in the pileup!\n", (double)conf->max_depth*conf->nfiles);
+        if ( (double)conf->max_depth * conf->nfiles / nsmpl < 250 )
+            fprintf(stderr, "Note: The maximum per-sample depth with -d %d is %.1fx\n", conf->max_depth,(double)conf->max_depth * conf->nfiles / nsmpl);
+    }
     bam_mplp_set_maxcnt(conf->iter, conf->max_depth);
-    conf->max_indel_depth = conf->max_indel_depth * nsmpl;
+    int64_t max_indel_depth = (int64_t)conf->max_indel_depth * nsmpl;
+    conf->max_indel_depth = max_indel_depth > INT_MAX ? INT_MAX : max_indel_depth;
     conf->bcf_rec = bcf_init1();
     bam_mplp_constructor(conf->iter, pileup_constructor);
     bam_mplp_destructor(conf->iter, pileup_destructor);
 
 
     // Run mpileup for multiple regions
+    int ret = 0;
     if ( nregs )
     {
         int ireg = 0;
@@ -966,12 +990,18 @@ static int mpileup(mplp_conf_t *conf)
                     bam_mplp_reset(conf->iter);
                 }
             }
-            mpileup_reg(conf,conf->reg_itr->beg,conf->reg_itr->end);
+            ret = mpileup_reg(conf,conf->reg_itr->beg,conf->reg_itr->end);
+            if ( ret<0 ) break;
         }
         while ( regitr_loop(conf->reg_itr) );
     }
-    else
-        mpileup_reg(conf,0,UINT32_MAX);
+    else if ( !conf->reg )
+        ret = mpileup_reg(conf,0,UINT32_MAX);
+    if ( ret<0 )
+    {
+        fprintf(stderr, "[%s] failed to read from input file\n", __func__);
+        exit(EXIT_FAILURE);
+    }
 
     flush_bcf_records(conf, conf->bcf_fp, conf->bcf_hdr, NULL);
 
@@ -998,6 +1028,8 @@ static int mpileup(mplp_conf_t *conf)
         free(conf->bc.ADF);
         free(conf->bc.SCR);
         free(conf->bc.QS);
+        free(conf->bc.QM);
+        free(conf->bcr[0].QM);
         free(conf->bc.ref_nm);
         free(conf->bc.alt_nm);
         free(conf->bc.fmt_arr);
@@ -1054,7 +1086,7 @@ int read_file_list(const char *file_list,int *n,char **argv[])
     {
         // allow empty lines and trailing spaces
         len = strlen(buf);
-        while ( len>0 && isspace(buf[len-1]) ) len--;
+        while ( len>0 && isspace_c(buf[len-1]) ) len--;
         if ( !len ) continue;
 
         // check sanity of the file list
@@ -1064,7 +1096,7 @@ int read_file_list(const char *file_list,int *n,char **argv[])
             // no such file, check if it is safe to print its name
             int i, safe_to_print = 1;
             for (i=0; i<len; i++)
-                if (!isprint(buf[i])) { safe_to_print = 0; break; }
+                if (!isprint_c(buf[i])) { safe_to_print = 0; break; }
             if ( safe_to_print )
                 fprintf(stderr,"The file list \"%s\" appears broken, could not locate: %s\n", file_list,buf);
             else
@@ -1125,6 +1157,7 @@ void parse_format_flag(uint32_t *flag, const char *str)
         SET_FMT_FLAG("DPR", B2B_FMT_DPR, "[warning] tag DPR functional, but deprecated. Please switch to `AD` in future.\n");
         SET_FMT_FLAG("DV", B2B_FMT_DV, "[warning] tag DV functional, but deprecated. Please switch to `AD` in future.\n");
         SET_FMT_FLAG("NMBZ", B2B_FMT_NMBZ, "");
+        SET_FMT_FLAG("QM", B2B_FMT_QM, "");
         SET_FMT_FLAG("QS", B2B_FMT_QS, "");
         SET_FMT_FLAG("SP", B2B_FMT_SP, "");
         SET_FMT_FLAG("SCR", B2B_FMT_SCR, "");
@@ -1136,7 +1169,6 @@ void parse_format_flag(uint32_t *flag, const char *str)
         SET_INFO_FLAG("FS", B2B_INFO_FS, "");
         SET_INFO_FLAG("IDV", B2B_INFO_IDV, "");
         SET_INFO_FLAG("IMF", B2B_INFO_IMF, "");
-        SET_INFO_FLAG("MIN_PL_SUM", B2B_INFO_MIN_PL_SUM, "");
         SET_INFO_FLAG("MQ0F", B2B_INFO_MQ0F, "");
         SET_INFO_FLAG("MQBZ", B2B_INFO_MQBZ, "");
         SET_INFO_FLAG("NM", B2B_INFO_NM, "");
@@ -1163,11 +1195,12 @@ static void list_annotations(FILE *fp)
         "\n"
         "FORMAT annotation tags available (\"FORMAT/\" prefix is optional):\n"
         "\n"
-        "  FORMAT/AD   .. Allelic depth (Number=R,Type=Integer)\n"
+        "* FORMAT/AD   .. Allelic depth (Number=R,Type=Integer)\n"
         "  FORMAT/ADF  .. Allelic depths on the forward strand (Number=R,Type=Integer)\n"
         "  FORMAT/ADR  .. Allelic depths on the reverse strand (Number=R,Type=Integer)\n"
         "  FORMAT/DP   .. Number of high-quality bases (Number=1,Type=Integer)\n"
         "  FORMAT/NMBZ .. Mann-Whitney U-z test of Number of Mismatches within supporting reads (Number=1,Type=Float)\n"
+        "  FORMAT/QM   .. Allele phred-score quality mean for use with +trio-dnm (Number=R,Type=Integer)\n"
         "  FORMAT/QS   .. Allele phred-score quality sum for use with `call -mG` and +trio-dnm (Number=R,Type=Integer)\n"
         "  FORMAT/SP   .. Phred-scaled strand bias P-value (Number=1,Type=Integer)\n"
         "  FORMAT/SCR  .. Number of soft-clipped reads (Number=1,Type=Integer)\n"
@@ -1181,8 +1214,6 @@ static void list_annotations(FILE *fp)
         "  INFO/FS    .. Fisher's exact test P-value to detect strand bias (Number=1,Type=Float)\n"
         "* INFO/IDV   .. Maximum number of raw reads supporting an indel (Number=1,Type=Integer)\n"
         "* INFO/IMF   .. Maximum fraction of raw reads supporting an indel (Number=1,Type=Float)\n"
-        "  INFO/MIN_PL_SUM\n"
-        "             .. Sum of min PL across all samples before normalization, experimental (Number=1,Type=Integer)\n"
         "* INFO/MQ0F  .. Fraction of reads with zero mapping quality (Number=1,Type=Float)\n"
         "* INFO/MQBZ  .. Mann-Whitney U test of Mapping Quality Bias (Number=1,Type=Float)\n"
         "* INFO/MQSBZ .. Mann-Whitney U-z test of Mapping Quality vs Strand Bias (Number=1,Type=Float)\n"
@@ -1213,7 +1244,7 @@ static void print_usage(FILE *fp, const mplp_conf_t *mplp)
         "\n"
         "Input options:\n"
         "  -6, --illumina1.3+      Quality is in the Illumina-1.3+ encoding\n"
-        "  -A, --count-orphans     Do not discard anomalous read pairs\n"
+        "  -A, --count-orphans     Include anomalous read pairs, with flag PAIRED but not PROPER_PAIR set\n"
         "  -b, --bam-list FILE     List of input BAM filenames, one per line\n"
         "  -B, --no-BAQ            Disable BAQ (per-Base Alignment Quality)\n"
         "  -C, --adjust-MQ INT     Adjust mapping quality [0]\n"
@@ -1257,7 +1288,9 @@ static void print_usage(FILE *fp, const mplp_conf_t *mplp)
         "  -o, --output FILE       Write output to FILE [standard output]\n"
         "  -O, --output-type TYPE  'b' compressed BCF; 'u' uncompressed BCF;\n"
         "                          'z' compressed VCF; 'v' uncompressed VCF; 0-9 compression level [v]\n"
+        "      --progress[=INT]    Print the current position (CHR:POS) to stderr every INT seconds [60]\n"
         "      --threads INT       Use multithreading with INT worker threads [0]\n"
+        "  -v, --verbosity INT     Verbosity level\n"
         "  -W, --write-index[=FMT] Automatically index the output files [off]\n"
         "\n"
         "SNP/INDEL genotype likelihoods options:\n"
@@ -1269,7 +1302,7 @@ static void print_usage(FILE *fp, const mplp_conf_t *mplp)
         "  -h, --tandem-qual INT   Coefficient for homopolymer errors [%d]\n", mplp->tandemQ);
     fprintf(fp,
         "  -I, --skip-indels       Do not perform indel calling\n"
-        "  -L, --max-idepth INT    Maximum per-file depth for INDEL calling [%d]\n", mplp->max_indel_depth);
+        "  -L, --max-idepth INT    Maximum average per-sample depth for INDEL calling [%d]\n", mplp->max_indel_depth);
     fprintf(fp,
         "  -m, --min-ireads INT    Minimum number gapped reads for indel candidates [%d]\n", mplp->min_support);
     fprintf(fp,
@@ -1367,7 +1400,7 @@ int main_mpileup(int argc, char *argv[])
     mplp.n_threads = 0;
     mplp.bsmpl = bam_smpl_init();
     // the default to be changed in future, see also parse_format_flag()
-    mplp.fmt_flag = B2B_INFO_BQBZ|B2B_INFO_IDV|B2B_INFO_IMF|B2B_INFO_MQ0F|B2B_INFO_MQBZ|B2B_INFO_MQSBZ|B2B_INFO_RPBZ|B2B_INFO_SCBZ|B2B_INFO_SGB|B2B_INFO_VDB;
+    mplp.fmt_flag = B2B_INFO_BQBZ|B2B_INFO_IDV|B2B_INFO_IMF|B2B_INFO_MQ0F|B2B_INFO_MQBZ|B2B_INFO_MQSBZ|B2B_INFO_RPBZ|B2B_INFO_SCBZ|B2B_INFO_SGB|B2B_INFO_VDB|B2B_FMT_AD;
     mplp.max_read_len = 500;
     mplp.ambig_reads = B2B_DROP;
     mplp.indel_win_size = 110;
@@ -1453,10 +1486,15 @@ int main_mpileup(int argc, char *argv[])
         {"no-poly-mqual", no_argument, NULL, 26},
         {"score-vs-ref",required_argument, NULL, 27},
         {"seqq-offset", required_argument, NULL, 28},
+        {"progress", optional_argument, NULL, 29},
+        {"verbosity",required_argument,NULL,'v'},
         {NULL, 0, NULL, 0}
     };
-    while ((c = getopt_long(argc, argv, "Ag:f:r:R:q:Q:C:BDd:L:b:P:po:e:h:Im:F:EG:6O:xa:s:S:t:T:M:X:UW::",lopts,NULL)) >= 0) {
+    while ((c = getopt_long(argc, argv, "Ag:f:r:R:q:Q:C:BDd:L:b:P:po:e:h:Im:F:EG:6O:xa:s:S:t:T:M:X:UW::v:",lopts,NULL)) >= 0) {
         switch (c) {
+        case 'v':
+            if ( apply_verbosity(optarg) < 0 ) error("Could not parse argument: --verbosity %s\n", optarg);
+            break;
         case 'x': mplp.flag &= ~MPLP_SMART_OVERLAPS; break;
         case  16 :
             mplp.rflag_skip_any_unset = bam_str2flag(optarg);
@@ -1502,6 +1540,7 @@ int main_mpileup(int argc, char *argv[])
         case  7 : noref = 1; break;
         case  8 : mplp.record_cmd_line = 0; break;
         case  9 : mplp.n_threads = strtol(optarg, 0, 0); break;
+        case 29 : mplp.progress = progress_init("mpileup", optarg); break;
         case 'd': mplp.max_depth = atoi(optarg); break;
         case 'r': mplp.reg_fname = strdup(optarg); break;
         case 'R': mplp.reg_fname = strdup(optarg); mplp.reg_is_file = 1; break;
@@ -1810,6 +1849,7 @@ int main_mpileup(int argc, char *argv[])
     if (mplp.bed) regidx_destroy(mplp.bed);
     if (mplp.bed_itr) regitr_destroy(mplp.bed_itr);
     if (mplp.reg) regidx_destroy(mplp.reg);
+    free(mplp.progress);
 
  err:
     bam_smpl_destroy(mplp.bsmpl);

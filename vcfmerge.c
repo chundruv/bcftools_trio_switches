@@ -1,6 +1,6 @@
 /*  vcfmerge.c -- Merge multiple VCF/BCF files to create one multi-sample file.
 
-    Copyright (C) 2012-2024 Genome Research Ltd.
+    Copyright (C) 2012-2026 Genome Research Ltd.
 
     Author: Petr Danecek <pd3@sanger.ac.uk>
 
@@ -132,6 +132,7 @@ typedef struct
     int mrec;       // allocated size of buf
     maux1_t *rec;   // buffer to keep reader's lines
     bcf1_t **lines; // source buffer: either gvcf or readers' buffer
+    bcf_hdr_t *hdr; // this reader's header
     int var_types;  // reader's variant types in the active [beg,end] window
 }
 buffer_t;
@@ -507,7 +508,16 @@ static void info_rules_init(args_t *args)
         if ( rule->type==BCF_HT_INT ) rule->type_size = sizeof(int32_t);
         else if ( rule->type==BCF_HT_REAL ) rule->type_size = sizeof(float);
         else if ( rule->type==BCF_HT_STR ) rule->type_size = sizeof(char);
-        else error("The INFO rule \"%s\" is not supported; the tag \"%s\" type is %d\n", ss,rule->hdr_tag,rule->type);
+        else
+        {
+            bcf_hrec_t *hrec = bcf_hdr_get_hrec(args->out_hdr, BCF_HL_INFO, "ID", rule->hdr_tag, NULL);
+            int itype = hrec ? bcf_hrec_find_key(hrec, "Type") : -1;
+            const char *type = itype >= 0 ? hrec->vals[itype] : "unknown";
+            error("Cannot apply INFO rule \"%s:%s\" to INFO/%s (Type=%s).\n"
+                    "Supported types are Integer and Float, or String with the join rule.\n"
+                    "Check the header definition or change --info-rules; use --info-rules - to disable the rules.\n",
+                    rule->hdr_tag, ss + strlen(ss) + 1, rule->hdr_tag, type);
+        }
 
         if ( !strcmp(rule->hdr_tag,"AC") || !strcmp(rule->hdr_tag,"AN") ) args->keep_AC_AN = 1;
 
@@ -691,7 +701,7 @@ void merge_headers(bcf_hdr_t *hw, const bcf_hdr_t *hr, const char *clash_prefix,
 
             int len = strlen(name) + strlen(clash_prefix) + 1;
             char *tmp = (char*) malloc(sizeof(char)*(len+1));
-            sprintf(tmp,"%s:%s",clash_prefix,name);
+            snprintf(tmp,len + 1,"%s:%s",clash_prefix,name);
             free(rmme);
             rmme = name = tmp;
         }
@@ -744,6 +754,31 @@ void normalize_alleles(char **als, int nals)
     free(lens);
 }
 
+// Check if alleles are equal; allows different case for sequence, but not for
+// symbolic alleles (<DUP> vs <dup>) and breakends (A]chr:1] vs A]CHR:1]) -
+// VCF specification explicitly makes symbolic alleles case-sensitive.
+static int alleles_equal(const char *a, const char *b)
+{
+    if ( a[0]=='<' || b[0]=='<' ) return strcmp(a,b)==0;
+
+    int in_mate = 0;
+    for (; *a && *b; a++, b++)
+    {
+        unsigned char ca = (unsigned char)*a;
+        unsigned char cb = (unsigned char)*b;
+
+        if ( in_mate )
+        {
+            if ( ca!=cb ) return 0;
+        }
+        else if ( nt_to_upper(ca)!=nt_to_upper(cb) ) return 0;
+
+        // The compared characters matched, so brackets are synchronized.
+        if ( ca=='[' || ca==']' ) in_mate = !in_mate;
+    }
+    return *a==*b;
+}
+
  /**
  * merge_alleles() - merge two REF,ALT records, $a and $b into $b.
  * @a:      alleles to be merged, first is REF
@@ -774,31 +809,19 @@ char **merge_alleles(char **a, int na, int *map, char **b, int *nb, int *mb)
     int rlb = !b[0][1] ? 1 : strlen(b[0]);
 
     // the most common case: same SNPs
-    if ( na==2 && *nb==2 && rla==1 && rlb==1 && a[1][0]==b[1][0] && !a[1][1] && !b[1][1] )
+    if ( na==2 && *nb==2 && rla==1 && rlb==1 && !a[1][1] && !b[1][1] &&
+        nt_to_upper(a[0][0])==nt_to_upper(b[0][0]) &&
+        nt_to_upper(a[1][0])==nt_to_upper(b[1][0]) )
     {
         map[1] = 1;
         return b;
     }
 
     // Sanity check: reference prefixes must be identical
-    if ( strncmp(a[0],b[0],rla<rlb?rla:rlb) )
+    if ( strncasecmp(a[0],b[0],rla<rlb?rla:rlb) )
     {
-        if ( strncasecmp(a[0],b[0],rla<rlb?rla:rlb) )
-        {
-            fprintf(stderr, "The REF prefixes differ: %s vs %s (%d,%d)\n", a[0],b[0],rla,rlb);
-            return NULL;
-        }
-        // Different case, change to uppercase
-        for (i=0; i<na; i++)
-        {
-            int len = strlen(a[i]);
-            for (j=0; j<len; j++) a[i][j] = toupper(a[i][j]);
-        }
-        for (i=0; i<*nb; i++)
-        {
-            int len = strlen(b[i]);
-            for (j=0; j<len; j++) b[i][j] = toupper(b[i][j]);
-        }
+        fprintf(stderr, "The REF prefixes differ: %s vs %s (%d,%d)\n", a[0],b[0],rla,rlb);
+        return NULL;
     }
 
     int n = *nb + na;
@@ -834,7 +857,7 @@ char **merge_alleles(char **a, int na, int *map, char **b, int *nb, int *mb)
             ai = a[i];
 
         for (j=1; j<*nb; j++)
-            if ( !strcasecmp(ai,b[j]) ) break;
+            if ( alleles_equal(ai,b[j]) ) break;
 
         if ( j<*nb ) // $b already has the same allele
         {
@@ -871,7 +894,10 @@ maux_t *maux_init(args_t *args)
     ma->smpl_nGsize = (int*) malloc(n_smpl*sizeof(int));
     ma->buf = (buffer_t*) calloc(ma->n,sizeof(buffer_t));
     for (i=0; i<ma->n; i++)
+    {
         ma->buf[i].rid = -1;
+        ma->buf[i].hdr = files->readers[i].header;
+    }
     ma->str = (kstring_t*) calloc(n_smpl,sizeof(kstring_t));
     if ( args->local_alleles )
     {
@@ -1649,7 +1675,7 @@ void init_local_alleles(args_t *args, bcf1_t *out, int ifmt_PL)
         }
         switch (fmt_ori->type)
         {
-            case BCF_BT_INT8:  BRANCH( int8_t, le_to_i8,  val==bcf_int8_missing,  val==bcf_int8_vector_end,  val); break;
+            case BCF_BT_INT8:  BRANCH( int8_t, le_to_i8,  val==bcf_int8_missing,  val==bcf_int8_vector_end,  val>=0 ? val : PL2PROB_MAX-1); break;
             case BCF_BT_INT16: BRANCH(int16_t, le_to_i16, val==bcf_int16_missing, val==bcf_int16_vector_end, val>=0 && val<PL2PROB_MAX ? val : PL2PROB_MAX-1); break;
             case BCF_BT_INT32: BRANCH(int32_t, le_to_i32, val==bcf_int32_missing, val==bcf_int32_vector_end, val>=0 && val<PL2PROB_MAX ? val : PL2PROB_MAX-1); break;
             default: error("Unexpected case: %d, PL\n", fmt_ori->type);
@@ -1685,7 +1711,7 @@ void update_local_alleles(args_t *args, bcf1_t *out)
                 }
             }
             if ( j==0 ) dst[j++] = bcf_int32_missing;
-            for (; j<ma->nlaa; j++) src[j] = bcf_int32_vector_end;
+            for (; j<ma->nlaa; j++) dst[j] = bcf_int32_vector_end;
             ismpl++;
         }
     }
@@ -1759,7 +1785,11 @@ void merge_GT(args_t *args, bcf_fmt_t **fmt_map, bcf1_t *out)
                         type_t val = convert(&p_ori[k * sizeof(type_t)]); \
                         if ( val==vector_end ) break; /* smaller ploidy */ \
                         ma->smpl_ploidy[ismpl+j]++; \
-                        if ( bcf_gt_is_missing(val) ) tmp[k] = 0; /* missing allele */ \
+                        if ( bcf_gt_is_missing(val) ) \
+                        { \
+                            if ( bcf_gt_is_phased(val) ) tmp[k] = 1; /* missing allele, phased */ \
+                            else tmp[k] = 0; /* missing allele, unphased */ \
+                        } \
                         else tmp[k] = val; \
                     } \
                     for (; k<nsize; k++) tmp[k] = bcf_int32_vector_end; \
@@ -1777,7 +1807,11 @@ void merge_GT(args_t *args, bcf_fmt_t **fmt_map, bcf1_t *out)
                     type_t val = convert(&p_ori[k * sizeof(type_t)]); \
                     if ( val==vector_end ) break; /* smaller ploidy */ \
                     ma->smpl_ploidy[ismpl+j]++; \
-                    if ( bcf_gt_is_missing(val) ) tmp[k] = 0; /* missing allele */ \
+                    if ( bcf_gt_is_missing(val) ) \
+                    { \
+                        if ( bcf_gt_is_phased(val) ) tmp[k] = 1; /* missing allele, phased */ \
+                        else tmp[k] = 0; /* missing allele, unphased */ \
+                    } \
                     else \
                     { \
                         int al = (val>>1) - 1; \
@@ -2002,7 +2036,7 @@ void merge_localized_numberG_format_field(args_t *args, bcf_fmt_t **fmt_map, bcf
         {
             case BCF_BT_INT8:  BRANCH(int32_t, int8_t,  le_to_i8,  val==bcf_int8_missing,  val==bcf_int8_vector_end,  tgt[tgt_idx]=bcf_int32_missing, tgt[tgt_idx]=bcf_int32_vector_end); break;
             case BCF_BT_INT16: BRANCH(int32_t, int16_t, le_to_i16, val==bcf_int16_missing, val==bcf_int16_vector_end, tgt[tgt_idx]=bcf_int32_missing, tgt[tgt_idx]=bcf_int32_vector_end); break;
-            case BCF_BT_INT32: BRANCH(int32_t, int32_t, le_to_i16, val==bcf_int32_missing, val==bcf_int32_vector_end, tgt[tgt_idx]=bcf_int32_missing, tgt[tgt_idx]=bcf_int32_vector_end); break;
+            case BCF_BT_INT32: BRANCH(int32_t, int32_t, le_to_i32, val==bcf_int32_missing, val==bcf_int32_vector_end, tgt[tgt_idx]=bcf_int32_missing, tgt[tgt_idx]=bcf_int32_vector_end); break;
             case BCF_BT_FLOAT: BRANCH(float, float, le_to_float, bcf_float_is_missing(val), bcf_float_is_vector_end(val), bcf_float_set_missing(tgt[tgt_idx]), bcf_float_set_vector_end(tgt[tgt_idx])); break;
             default: error("Unexpected case: %d, %s\n", fmt_ori->type, key);
         }
@@ -2257,9 +2291,8 @@ void merge_format_field(args_t *args, bcf_fmt_t **fmt_map, missing_rule_t *mrule
                 { \
                     tgt = (tgt_type_t *) ma->tmp_arr + (ismpl+j)*nsize; \
                     src = fmt_ori->p + sizeof(src_type_t) * j * fmt_ori->n; \
-                    int tag_missing = src_is_missing && fmt_ori->n==1; \
-                    if (!tag_missing) \
-                    { \
+                    int tag_missing = src_is_missing && fmt_ori->n==1;  \
+                    if ( src_is_missing && fmt_ori->n>1 ) { \
                         src += sizeof(src_type_t); \
                         tag_missing = src_is_vector_end ; \
                     } \
@@ -2345,9 +2378,9 @@ void merge_format_field(args_t *args, bcf_fmt_t **fmt_map, missing_rule_t *mrule
                 for (j=0; j<bcf_hdr_nsamples(hdr); j++) \
                 { \
                     tgt = (tgt_type_t *) ma->tmp_arr + (ismpl+j)*nsize; \
-                    src = fmt_ori->p + sizeof(src_type_t) * j * fmt_ori->size; \
+                    src = fmt_ori->p + j*fmt_ori->size; \
                     int tag_missing = src_is_missing && fmt_ori->n==1;  \
-                    if (!tag_missing) { \
+                    if ( src_is_missing && fmt_ori->n>1 ) { \
                         src += sizeof(src_type_t); \
                         tag_missing = src_is_vector_end ; \
                     } \
@@ -2358,7 +2391,7 @@ void merge_format_field(args_t *args, bcf_fmt_t **fmt_map, missing_rule_t *mrule
                         for (l=1; l<nsize; l++) { tgt++; tgt_set_vector_end; } \
                         continue; \
                     } \
-                    src = fmt_ori->p + sizeof(src_type_t) * j *fmt_ori->size; \
+                    src = fmt_ori->p + j*fmt_ori->size; \
                     if ( ma->buf[i].unkn_allele )  /* Use value from the unknown allele when available */ \
                     { \
                         int iunkn = ma->buf[i].unkn_allele; \
@@ -2633,7 +2666,7 @@ void gvcf_write_block(args_t *args, int start, int end)
     if ( bcf_write1(args->out_fh, args->out_hdr, out)!=0 ) error("[%s] Error: cannot write to %s\n", __func__,args->output_fname);
     bcf_clear1(out);
 
-    // Inactivate blocks which do not extend beyond END and find new gvcf_min
+    // Deactivate blocks which do not extend beyond END and find new gvcf_min
     min = INT_MAX;
     for (i=0; i<args->files->nreaders; i++)
     {
@@ -2712,20 +2745,33 @@ void gvcf_flush(args_t *args, int done)
     }
 }
 
-static inline int is_gvcf_block(bcf1_t *line)
+static inline int is_gvcf_block(args_t *args, bcf1_t *line)
 {
+    maux_t *ma;
+
     if ( line->rlen<=1 ) return 0;
     if ( strlen(line->d.allele[0])==line->rlen ) return 0;
-    if ( line->n_allele==1 ) return 1;
+    if ( line->n_allele==1 ) goto is_gvcf;
 
     int i;
     for (i=1; i<line->n_allele; i++)
     {
-        if ( !strcmp(line->d.allele[i],"<*>") ) return 1;
-        if ( !strcmp(line->d.allele[i],"<NON_REF>") ) return 1;
-        if ( !strcmp(line->d.allele[i],"<X>") ) return 1;
+        if ( !strcmp(line->d.allele[i],"<*>") ) goto is_gvcf;
+        if ( !strcmp(line->d.allele[i],"<NON_REF>") ) goto is_gvcf;
+        if ( !strcmp(line->d.allele[i],"<X>") ) goto is_gvcf;
     }
     return 0;
+
+is_gvcf:
+    ma = args->maux;
+    if ( !ma->gvcf )
+    {
+        args->do_gvcf = 1;
+        ma->gvcf = (gvcf_aux_t*) calloc(ma->n,sizeof(gvcf_aux_t));  // -Walloc-size-larger-than gives a harmless warning caused by signed integer ma->n
+        for (i=0; i<ma->n; i++)
+            ma->gvcf[i].line = bcf_init1();
+    }
+    return 1;
 }
 
 /*
@@ -2765,7 +2811,7 @@ void gvcf_stage(args_t *args, int pos)
         int irec = maux->buf[i].beg;
         bcf_hdr_t *hdr = bcf_sr_get_header(files, i);
         bcf1_t *line = args->files->readers[i].buffer[irec];
-        int ret = is_gvcf_block(line) ? bcf_get_info_int32(hdr,line,"END",&end,&nend) : 0;
+        int ret = is_gvcf_block(args,line) ? bcf_get_info_int32(hdr,line,"END",&end,&nend) : 0;
         if ( ret==1 )
         {
             if ( end[0] == line->pos + 1 )  // POS and INFO/END are identical, treat as if a normal w/o INFO/END
@@ -2918,26 +2964,56 @@ static const int
     indel_mask = (VCF_INDEL<<1),
     ins_mask   = VCF_INS<<1,
     del_mask   = VCF_DEL<<1,
-    ref_mask   = 1;
+    ref_mask   = 1,
+    other_mask = VCF_OTHER<<1;
+
+typedef struct
+{
+    int types,      // selected types, see the *_mask(s) above
+        end;        // if symbolic allele is involved, the END coordinate of the first record
+    bcf1_t *rec;    // the first record selected
+}
+selected_t;
 
 // Can these types be merged given the -m settings? Despite the function's name, its focus is on
 // excluding incompatible records, there will be a finer matching later in stage_line()
-static inline int types_compatible(args_t *args, int selected_types, buffer_t *buf, int irec)
+static inline int types_compatible(args_t *args, selected_t *selected, buffer_t *buf, int irec)
 {
     int k;
     maux_t *maux = args->maux;
     bcf1_t *rec = buf->lines[irec];
     int rec_types = buf->rec[irec].var_types;
 
-    assert( selected_types );   // this is trivially true, set in can_merge()
+    int end = -1;
+    if ( rec_types&other_mask )
+    {
+        int32_t *itmp = NULL, nitmp = 0;
+        bcf_get_info_int32(buf->hdr,rec,"END",&itmp,&nitmp);
+        end = nitmp==1 ? itmp[0] : -1;
+        free(itmp);
+    }
+
+    // First time here?
+    if ( !selected->types )
+    {
+        selected->end = end;
+        selected->rec = rec;
+        selected->types = rec_types;
+        return 1;
+    }
+
+    if ( args->collapse==BCF_SR_PAIR_EXACT )
+    {
+        if ( maux->nals != rec->n_allele ) return 0;
+    }
 
     if ( args->collapse & COLLAPSE_ANY ) return 1;  // can merge anything with anything
 
     // REF and gVCF_REF with no other alleles present can be merged with anything
-    if ( (selected_types&ref_mask) && !(selected_types&(~ref_mask)) ) return 1;
+    if ( (selected->types&ref_mask) && !(selected->types&(~ref_mask)) ) return 1;
     if ( (rec_types&ref_mask) && !(rec_types&(~ref_mask)) ) return 1;
 
-    if ( args->collapse!=COLLAPSE_NONE )
+    if ( args->collapse!=COLLAPSE_NONE && args->collapse!=BCF_SR_PAIR_EXACT )
     {
         // If we are here, one the following modes must have been set: both,snps,indels,snp-ins-del
         // Include the new record if
@@ -2945,34 +3021,53 @@ static inline int types_compatible(args_t *args, int selected_types, buffer_t *b
         //  - rec has indel, we already have an indel, and -m both,indels,snp-ins-del
         if ( args->collapse&(COLLAPSE_SNPS|COLLAPSE_SNP_INS_DEL) )
         {
-            if ( (rec_types&snp_mask) && (selected_types&snp_mask) ) return 1;
+            if ( (rec_types&snp_mask) && (selected->types&snp_mask) ) return 1;
         }
         if ( args->collapse&COLLAPSE_INDELS )
         {
-            if ( (rec_types&indel_mask) && (selected_types&indel_mask) ) return 1;
+            if ( (rec_types&indel_mask) && (selected->types&indel_mask) ) return 1;
         }
         if ( args->collapse&COLLAPSE_SNP_INS_DEL )
         {
-            if ( (rec_types&ins_mask) && (selected_types&ins_mask) ) return 1;
-            if ( (rec_types&del_mask) && (selected_types&del_mask) ) return 1;
+            if ( (rec_types&ins_mask) && (selected->types&ins_mask) ) return 1;
+            if ( (rec_types&del_mask) && (selected->types&del_mask) ) return 1;
         }
         // Whatever is left, allow to match if the alleles match exactly
     }
 
     // The -m none mode or exact matching requested
     // Simple test first: are the variants of the same type?
-    int x = selected_types >> 1;        // remove REF
-    int y = rec_types >> 1;             // remove REF
-    while ( x && y ) { x>>=1; y>>=1; }
-    if ( x || y ) return 0;             // the types differ
+    int x = selected->types;
+    int y = rec_types;
+    if ( !(x&y) ) return 0;                 // no matching type
+    if ( (x&y)!=x && (x&y)!=y ) return 0;   // neither is a type subset of the other
+    if ( args->collapse==BCF_SR_PAIR_EXACT && ((x&y)!=x || (x&y)!=y) ) return 0;
 
     if ( vcmp_set_ref(args->vcmp,maux->als[0],rec->d.allele[0]) < 0 ) return 0;   // refs are not compatible
-    for (k=1; k<rec->n_allele; k++)
+    if ( args->collapse!=BCF_SR_PAIR_EXACT )
     {
-        if ( bcf_has_variant_type(rec,k,VCF_REF) ) continue;    // this must be gVCF_REF (<*> or <NON_REF>)
-        if ( vcmp_find_allele(args->vcmp,maux->als+1,maux->nals-1,rec->d.allele[k])>=0 ) break;
+        for (k=1; k<rec->n_allele; k++)
+        {
+            if ( bcf_has_variant_type(rec,k,VCF_REF) ) continue;    // this must be gVCF_REF (<*> or <NON_REF>)
+            if ( vcmp_find_allele(args->vcmp,maux->als+1,maux->nals-1,rec->d.allele[k])>=0 ) break;
+        }
+        if ( k==rec->n_allele ) return 0;   // none of the alleles in rec is present in maux
     }
-    if ( k==rec->n_allele ) return 0;   // this record has a new allele rec->d.allele[k]
+    else
+    {
+        for (k=1; k<rec->n_allele; k++)
+        {
+            if ( vcmp_find_allele(args->vcmp,maux->als+1,maux->nals-1,rec->d.allele[k]) < 0 ) break;
+        }
+        if ( k!=rec->n_allele ) return 0;   // at least one of the alleles in rec is not present in maux
+    }
+
+    if ( selected->types&other_mask && rec_types&other_mask )
+    {
+        // both records have symbolic alleles and the alleles are the same - does END match as well?
+        if ( selected->end!=end ) return 0;
+    }
+
     return 1;   // all alleles in rec are also in the records selected thus far, perhaps save for gVCF_REF
 }
 
@@ -3026,7 +3121,7 @@ static void maux_update_alleles(args_t *args, int ireader, int irec)
 
    At the same time count how many times is each allele present across the readers and records
    so that we can prioritize the records with the same alleles to come first. In the end maximum
-   one record at a time can be selected from each reader and that witll be done in stage_line().
+   one record at a time can be selected from each reader and that will be done in stage_line().
 
    The function maux_reset already initialized structures for this position, so here each
    reader comes with the beg,end indexes that point to records with the same maux_t.pos position.
@@ -3090,7 +3185,7 @@ int can_merge(args_t *args)
                     var_type &= ~VCF_INDEL;
                 }
                 var_type = var_type ? var_type<<1 : ref_mask;
-                if ( args->do_gvcf && is_gvcf_block(line) ) var_type |= ref_mask;
+                if ( args->do_gvcf && is_gvcf_block(args,line) ) var_type |= ref_mask;
                 buf->rec[j].var_types = var_type;
             }
             maux->var_types |= buf->rec[j].var_types;
@@ -3099,7 +3194,7 @@ int can_merge(args_t *args)
     }
     if ( !ntodo ) return 0;
 
-    int selected_types = 0;
+    selected_t selected = {0,0,NULL};
 
     // In this loop we select from each reader compatible candidate lines.
     // (i.e. SNPs or indels). Go through all files and all lines at this
@@ -3114,7 +3209,7 @@ int can_merge(args_t *args)
             gaux[i].line->d.allele[0][0] = ref;
             gaux[i].line->pos = maux->pos;
             maux_update_alleles(args, i, buf->beg);
-            selected_types |= ref_mask;
+            selected.types |= ref_mask;
             continue;
         }
         for (j=buf->beg; j<buf->end; j++)
@@ -3129,16 +3224,25 @@ int can_merge(args_t *args)
             {
                 if ( strcmp(id,line->d.id) ) continue;      // matching by ID and it does not match the selected record
             }
-            else if ( selected_types && !types_compatible(args,selected_types,buf,j) ) continue;
-            else
-            {
-                // First time here, choosing the first line: prioritize SNPs when available in the -m snps,both modes
-                if ( (args->collapse&COLLAPSE_SNPS || args->collapse==COLLAPSE_NONE)     // asked to merge SNVs into multiallelics
-                        && (maux->var_types&snp_mask)                   // there are SNVs at the current position
-                        && !(buf->rec[j].var_types&(snp_mask|ref_mask)) // and this record is not a SNV nor ref
-                   ) continue;
-            }
-            selected_types |= line_types;
+            else if ( !types_compatible(args,&selected,buf,j) ) continue;
+
+            // This is not a good code. It makes the incorrect assumption of always having a SNP record available.
+            // However, that is not always the case and prevents the merging of G>GT,T with G>GT (see test/merge.multiallelics.1.*.vcf).
+            // We'd need to first check if it is possible to merge with something at all, and only then start excluding.
+            // Anyway, the can_merge() function should be about a *possibility*, one might argue that the priority should be handled in
+            // the stage_line() function.
+            // Commenting this out makes only one difference in our test case: reorders the output lines so that indels can come first.
+            //
+            //  else
+            //  {
+            //      // First time here, choosing the first line: prioritize SNPs when available in the -m snps,both modes
+            //      if ( (args->collapse&COLLAPSE_SNPS || args->collapse==COLLAPSE_NONE)     // asked to merge SNVs into multiallelics
+            //              && (maux->var_types&snp_mask)                   // there are SNVs at the current position
+            //              && !(buf->rec[j].var_types&(snp_mask|ref_mask)) // and this record is not a SNV nor ref
+            //         ) continue;
+            //  }
+
+            selected.types |= line_types;
 
             buf->rec[j].skip = 0;   // the j-th record from i-th reader can be included. Final decision will be made in stage_line
             maux_update_alleles(args, i, j);
@@ -3181,7 +3285,8 @@ void stage_line(args_t *args)
             if ( buf->rec[j].skip )
             {
                 int is_gvcf = maux->gvcf && maux->gvcf[i].active ? 1 : 0;
-                if ( !is_gvcf && is_gvcf_block(buf->lines[j]) ) is_gvcf = 1;
+                if ( !is_gvcf && is_gvcf_block(args,buf->lines[j]) ) is_gvcf = 1;
+                if ( is_gvcf && buf->rec[j].skip && !maux->gvcf[i].active ) continue;
                 if ( !is_gvcf ) continue;   // done or not compatible
             }
             if ( args->merge_by_id ) break;     // if merging by ID and the line is compatible, the this is THE line
@@ -3201,7 +3306,7 @@ void stage_line(args_t *args)
         if ( j>=buf->end )
         {
             // no matching allele found in this file
-            if ( args->collapse==COLLAPSE_NONE ) continue;  // exact matching requested, skip
+            if ( args->collapse==COLLAPSE_NONE || args->collapse==BCF_SR_PAIR_EXACT ) continue;  // exact matching requested, skip
 
             // choose something compatible to create a multiallelic site given the -m criteria
             for (j=buf->beg; j<buf->end; j++)
@@ -3372,6 +3477,7 @@ void merge_vcf(args_t *args)
     if ( args->out_fh == NULL ) error("Can't write to \"%s\": %s\n", args->output_fname, strerror(errno));
     if ( args->n_threads ) hts_set_opt(args->out_fh, HTS_OPT_THREAD_POOL, args->files->p); //hts_set_threads(args->out_fh, args->n_threads);
     args->out_hdr = bcf_hdr_init("w");
+    bcf_hdr_set_version(args->out_hdr, bcf_hdr_get_version(args->files->readers[0].header));
 
     if ( args->header_fname )
     {
@@ -3393,7 +3499,6 @@ void merge_vcf(args_t *args)
     info_rules_init(args);
     missing_rules_init(args);
 
-    bcf_hdr_set_version(args->out_hdr, bcf_hdr_get_version(args->files->readers[0].header));
     if ( bcf_hdr_write(args->out_fh, args->out_hdr)!=0 ) error("[%s] Error: cannot write to %s\n", __func__,args->output_fname);
     if ( args->header_only )
     {
@@ -3434,6 +3539,7 @@ void merge_vcf(args_t *args)
         clean_buffer(args);
         // debug_state(args);
     }
+    if ( args->files->errnum ) error("Error: %s\n", bcf_sr_strerror(args->files->errnum));
     free(rid_tab);
     if ( args->do_gvcf )
         gvcf_flush(args,1);
@@ -3479,7 +3585,7 @@ static void usage(void)
     fprintf(stderr, "    -i, --info-rules TAG:METHOD,..    Rules for merging INFO fields (method is one of sum,avg,min,max,join) or \"-\" to turn off the default [DP:sum,DP4:sum]\n");
     fprintf(stderr, "    -l, --file-list FILE              Read file names from the file\n");
     fprintf(stderr, "    -L, --local-alleles INT           If more than INT alt alleles are encountered, drop FMT/PL and output LAA+LPL instead; 0=unlimited [0]\n");
-    fprintf(stderr, "    -m, --merge STRING[*|**]          Allow multiallelic records for snps,indels,both,snp-ins-del,all,none,id,*,**; see man page for details [both]\n");
+    fprintf(stderr, "    -m, --merge STRING[*|**]          Allow multiallelic records for snps,indels,both,snp-ins-del,all,exact,none,id,*,**; see man page for details [both]\n");
     fprintf(stderr, "    -M, --missing-rules TAG:METHOD    Rules for replacing missing values in numeric vectors (.,0,max) when unknown allele <*> is not present [.]\n");
     fprintf(stderr, "        --no-index                    Merge unindexed files, the same chromosomal order is required and -r/-R are not allowed\n");
     fprintf(stderr, "        --no-version                  Do not append version and command line to the header\n");
@@ -3489,6 +3595,7 @@ static void usage(void)
     fprintf(stderr, "    -R, --regions-file FILE           Restrict to regions listed in a file\n");
     fprintf(stderr, "        --regions-overlap 0|1|2       Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1]\n");
     fprintf(stderr, "        --threads INT                 Use multithreading with INT worker threads [0]\n");
+    fprintf(stderr, "    -v, --verbosity INT               Verbosity level\n");
     fprintf(stderr, "    -W, --write-index[=FMT]           Automatically index the output files [off]\n");
     fprintf(stderr, "\n");
     exit(1);
@@ -3535,11 +3642,15 @@ int main_vcfmerge(int argc, char *argv[])
         {"force-single",no_argument,NULL,12},
         {"filter-logic",required_argument,NULL,'F'},
         {"write-index",optional_argument,NULL,'W'},
+        {"verbosity",required_argument,NULL,'v'},
         {NULL,0,NULL,0}
     };
     char *tmp;
-    while ((c = getopt_long(argc, argv, "hm:f:r:R:o:O:i:M:l:g:F:0L:W::",loptions,NULL)) >= 0) {
+    while ((c = getopt_long(argc, argv, "hm:f:r:R:o:O:i:M:l:g:F:0L:W::v:",loptions,NULL)) >= 0) {
         switch (c) {
+            case 'v':
+                if ( apply_verbosity(optarg) < 0 ) error("Could not parse argument: --verbosity %s\n", optarg);
+                break;
             case 'L':
                 args->local_alleles = strtol(optarg,&tmp,10);
                 if ( *tmp ) error("Could not parse argument: --local-alleles %s\n", optarg);
@@ -3597,6 +3708,7 @@ int main_vcfmerge(int argc, char *argv[])
                 else if ( !strncmp(optarg,"all",len) ) args->collapse |= COLLAPSE_ANY;
                 else if ( !strncmp(optarg,"both",len) ) args->collapse |= COLLAPSE_BOTH;
                 else if ( !strncmp(optarg,"none",len) ) args->collapse = COLLAPSE_NONE;
+                else if ( !strncmp(optarg,"exact",len) ) args->collapse = BCF_SR_PAIR_EXACT;
                 else error("The -m type \"%s\" is not recognised.\n", optarg);
                 break;
             }

@@ -1,6 +1,6 @@
 /*  filter.c -- filter expressions.
 
-    Copyright (C) 2013-2024 Genome Research Ltd.
+    Copyright (C) 2013-2026 Genome Research Ltd.
 
     Author: Petr Danecek <pd3@sanger.ac.uk>
 
@@ -45,6 +45,11 @@ THE SOFTWARE.  */
 #include "bcftools.h"
 
 #if ENABLE_PERL_FILTERS
+// Work around clang warning problems
+#  if defined(__clang__)
+#    define PERL_GCC_BRACE_GROUPS_FORBIDDEN
+#  endif
+
 #  define filter_t perl_filter_t
 #  include <EXTERN.h>
 #  include <perl.h>
@@ -68,11 +73,23 @@ typedef struct _token_t
     char *tag;          // for debugging and printout only, VCF tag name
     double threshold;   // filtering threshold
     int is_constant;    // the threshold is set
-    int hdr_id, hl_type, ht_type;   // BCF header lookup ID and one of BCF_HL_* types and BCF_HT_* types
+    int hdr_id, hl_type, ht_type, vl_len;   // BCF header lookup ID and one of BCF_HL_*, BCF_HT_*, BCF_VL_* types
+
+    // which entries to extract from VCF vectors:
+    //  - idx selects the mode
+    //  - idxs describes a selection of values to extract
+    //      expr    idx    idxs
+    //      X[0]      0    NULL
+    //      X[2]      2    NULL
+    //      X[0,2]   -2    [1,0,1]
+    //      X[1-3]   -2    [0,1,1,1]
+    //      X[1-]    -2    [0,-1]
+    //      X[*]     -2    [-1]
+    //      AD[*:GT] -3    choose AD entries using this sample's GT
     int idx;            // 0-based index to VCF vectors,
                         //  -2: list (e.g. [0,1,2] or [1..3] or [1..] or any field[*], which is equivalent to [0..])
                         //  -3: select indices on the fly based on values in GT
-    int *idxs;          // set indexes to 0 to exclude, to 1 to include, and last element negative if unlimited; used by VCF retrievers only
+    int *idxs;          // membership mask: 0 to exclude, 1 to include, and last element negative if unlimited; used only to extract values
     int nidxs, nuidxs;  // size of idxs array and the number of elements set to 1
     uint8_t *usmpl;     // bitmask of used samples as set by idx, set for FORMAT fields, NULL otherwise
     int nsamples;       // number of samples for format fields, 0 for info and other fields
@@ -86,11 +103,12 @@ typedef struct _token_t
     // modified on filter evaluation at each VCF line
     double *values;
     kstring_t str_value;
-    int is_str, is_missing; // is_missing is set only for constants, variables are controled via nvalues
+    int is_str, is_missing; // is_missing is set only for constants, variables are controlled via nvalues
     int pass_site;          // -1 not applicable, 0 fails, >0 pass
     uint8_t *pass_samples;  // status of individual samples
     int nvalues, mvalues;   // number of used values: n=0 for missing values, n=1 for scalars, for strings n=str_value.l
     int nval1;              // number of per-sample fields or string length
+    int info_only;          // AF,MAF,AC,AN,MAC with the INFO/ prefix, never calculated from FORMAT/GT
 }
 token_t;
 
@@ -104,11 +122,25 @@ struct _filter_t
     float   *tmpf;
     kstring_t tmps;
     int max_unpack, mtmpi, mtmpf, nsamples;
+    uint8_t *sample_mask;   // bitmask restricting samples for FMT->INFO calculations
+    int sample_mask_set;    // number of samples after masking, 0: sample mask not used
     struct {
         bcf1_t *line;
         int32_t *buf, nbuf, mbuf;   // GTs as obtained by bcf_get_genotypes()
         uint64_t *mask;             // GTs as mask, e.g 0/0 is 1; 0/1 is 3, max 63 unique alleles
     } cached_GT;
+    struct {
+        bcf1_t *line;
+        int n_missing;
+        int n_samples;  // to be able to calculate F_MISSING
+        int AN;
+        int m_als;      // the size of allocated AC and AF
+        int32_t *AC;    // AC,AF are of size n_allele, idx=0 is for the REF allele, i.e. Number=R, not VCF's Number=A
+        double *AF;
+        int info_only;  // the cache was filled for a tag with the INFO/ prefix
+    } cached_site;
+    double *info_af;    // INFO/AF as Number=R, see get_info_af()
+    int minfo_af;
 #if ENABLE_PERL_FILTERS
     PerlInterpreter *perl;
 #endif
@@ -162,29 +194,38 @@ struct _filter_t
 #define TOK_NOT_IN  39      // does not contain, e.g. FILTER!~"A"
 #define TOK_MODULO  40      // %
 #define TOK_EXT     41      // external values set before each filter_test_ext() call, can be one of {},{str},{int},{float}
+#define TOK_FISHER  42
+#define TOK_sCOUNT  43
+#define TOK_COMMA   44      // separates aggregate value and sample selection expressions
 
-//                      0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41
+//                      0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43
 //                        ( ) [ < = > ] ! | &  +  -  *  /  M  m  a  A  O  ~  ^  S  .  l  f  c  p  b  P  i  s                          %
-static int op_prec[] = {0,1,1,5,5,5,5,5,5,2,3, 6, 6, 7, 7, 8, 8, 8, 3, 2, 5, 5, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 7, 0};
+static int op_prec[] = {0,1,1,5,5,5,5,5,5,2,3, 6, 6, 7, 7, 8, 8, 8, 3, 2, 5, 5, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 7, 0, 8, 8};
 #define TOKEN_STRING "x()[<=>]!|&+-*/MmaAO~^S.lfcpis"       // this is only for debugging, not maintained diligently
 
 static void cmp_vector_strings(token_t *atok, token_t *btok, token_t *rtok);
 inline static void tok_init_samples(token_t *atok, token_t *btok, token_t *rtok);
+
+static int is_aggregate(int tok_type)
+{
+    return tok_type==TOK_MAX || tok_type==TOK_MIN || tok_type==TOK_AVG ||
+           tok_type==TOK_MEDIAN || tok_type==TOK_STDEV || tok_type==TOK_SUM;
+}
 
 
 // Return negative values if it is a function with variable number of arguments
 static int filters_next_token(char **str, int *len)
 {
     char *tmp = *str;
-    while ( *tmp && isspace(*tmp) ) tmp++;
+    while ( *tmp && isspace_c(*tmp) ) tmp++;
     *str = tmp;
     *len = 0;
 
     // test for doubles: d.ddde[+-]dd
-    if ( isdigit(*str[0]) || *str[0]=='.' )   // strtod would eat +/-
+    if ( isdigit_c(*str[0]) || *str[0]=='.' )   // strtod would eat +/-
     {
         double HTS_UNUSED v = strtod(*str, &tmp);
-        if ( *str!=tmp && (!tmp[0] || !isalnum(tmp[0])) )
+        if ( *str!=tmp && (!tmp[0] || !isalnum_c(tmp[0])) )
         {
             *len = tmp - (*str);
             return TOK_VAL;
@@ -192,6 +233,7 @@ static int filters_next_token(char **str, int *len)
         tmp = *str;
     }
 
+    if ( !strncasecmp(tmp,"SMPL_COUNT(",11) ) { (*str) += 10; return TOK_sCOUNT; }
     if ( !strncasecmp(tmp,"SMPL_MAX(",9) ) { (*str) += 8; return TOK_sMAX; }
     if ( !strncasecmp(tmp,"SMPL_MIN(",9) ) { (*str) += 8; return TOK_sMIN; }
     if ( !strncasecmp(tmp,"SMPL_MEAN(",10) ) { (*str) += 9; return TOK_sAVG; }
@@ -199,6 +241,7 @@ static int filters_next_token(char **str, int *len)
     if ( !strncasecmp(tmp,"SMPL_AVG(",9) ) { (*str) += 8; return TOK_sAVG; }
     if ( !strncasecmp(tmp,"SMPL_STDEV(",11) ) { (*str) += 10; return TOK_sSTDEV; }
     if ( !strncasecmp(tmp,"SMPL_SUM(",9) ) { (*str) += 8; return TOK_sSUM; }
+    if ( !strncasecmp(tmp,"sCOUNT(",7) ) { (*str) += 6; return TOK_sCOUNT; }
     if ( !strncasecmp(tmp,"sMAX(",5) ) { (*str) += 4; return TOK_sMAX; }
     if ( !strncasecmp(tmp,"sMIN(",5) ) { (*str) += 4; return TOK_sMIN; }
     if ( !strncasecmp(tmp,"sMEAN(",6) ) { (*str) += 5; return TOK_sAVG; }
@@ -214,9 +257,10 @@ static int filters_next_token(char **str, int *len)
     if ( !strncasecmp(tmp,"STDEV(",6) ) { (*str) += 5; return TOK_STDEV; }
     if ( !strncasecmp(tmp,"SUM(",4) ) { (*str) += 3; return TOK_SUM; }
     if ( !strncasecmp(tmp,"ABS(",4) ) { (*str) += 3; return TOK_ABS; }
-    if ( !strncasecmp(tmp,"COUNT(",4) ) { (*str) += 5; return TOK_CNT; }
+    if ( !strncasecmp(tmp,"COUNT(",6) ) { (*str) += 5; return TOK_CNT; }
     if ( !strncasecmp(tmp,"STRLEN(",7) ) { (*str) += 6; return TOK_LEN; }
     if ( !strncasecmp(tmp,"BINOM(",6) ) { (*str) += 5; return -TOK_BINOM; }
+    if ( !strncasecmp(tmp,"FISHER(",6) ) { (*str) += 6; return -TOK_FISHER; }
     if ( !strncasecmp(tmp,"PHRED(",6) ) { (*str) += 5; return TOK_PHRED; }
     if ( !strncasecmp(tmp,"%MAX(",5) ) { (*str) += 4; return TOK_MAX; } // for backward compatibility
     if ( !strncasecmp(tmp,"%MIN(",5) ) { (*str) += 4; return TOK_MIN; } // for backward compatibility
@@ -236,7 +280,7 @@ static int filters_next_token(char **str, int *len)
 
     if ( tmp[0]=='@' )  // file name
     {
-        while ( *tmp && !isspace(*tmp) && *tmp!='=' && *tmp!='!' ) tmp++;
+        while ( *tmp && !isspace_c(*tmp) && *tmp!='=' && *tmp!='!' ) tmp++;
         *len = tmp - (*str);
         return TOK_VAL;
     }
@@ -248,7 +292,7 @@ static int filters_next_token(char **str, int *len)
         {
             if ( tmp[0]=='"' ) break;
             if ( tmp[0]=='\'' ) break;
-            if ( isspace(tmp[0]) ) break;
+            if ( isspace_c(tmp[0]) ) break;
             if ( tmp[0]=='<' ) break;
             if ( tmp[0]=='>' ) break;
             if ( tmp[0]=='=' ) break;
@@ -257,6 +301,7 @@ static int filters_next_token(char **str, int *len)
             if ( tmp[0]=='|' ) break;
             if ( tmp[0]=='(' ) break;
             if ( tmp[0]==')' ) break;
+            if ( tmp[0]==',' ) break;
             if ( tmp[0]=='+' ) break;
             if ( tmp[0]=='*' ) break;
             if ( tmp[0]=='-' ) break;
@@ -304,6 +349,7 @@ static int filters_next_token(char **str, int *len)
     }
     if ( tmp[0]=='(' ) { (*str) += 1; return TOK_LFT; }
     if ( tmp[0]==')' ) { (*str) += 1; return TOK_RGT; }
+    if ( tmp[0]==',' ) { (*str) += 1; return TOK_COMMA; }
     if ( tmp[0]=='&' && tmp[1]=='&' ) { (*str) += 2; return TOK_AND_VEC; }
     if ( tmp[0]=='|' && tmp[1]=='|' ) { (*str) += 2; return TOK_OR_VEC; }
     if ( tmp[0]=='&' ) { (*str) += 1; return TOK_AND; }
@@ -318,10 +364,6 @@ static int filters_next_token(char **str, int *len)
     *len = tmp - (*str);
     return TOK_VAL;
 }
-
-#define FILTER_OK 0
-#define FILTER_ERR_UNKN_TAGS 1
-#define FILTER_ERR_OTHER 2
 
 static void filter_add_undef_tag(filter_t *filter, char *str)
 {
@@ -383,11 +425,14 @@ char *expand_path(char *path)
         if ( !path[1] || path[1] == '/' )
         {
 #ifdef _WIN32
-            kputs(getenv("HOMEDRIVE"), &str);
-            kputs(getenv("HOMEPATH"), &str);
+            char *homedrive = getenv("HOMEDRIVE");
+            char *homepath = getenv("HOMEPATH");
+            if (homedrive) kputs(homedrive, &str);
+            if (homepath) kputs(homepath, &str);
 #else
             // ~ or ~/path
-            kputs(getenv("HOME"), &str);
+            char *home = getenv("HOME");
+            if (home) kputs(home, &str); else kputc('.', &str);
             if ( path[1] ) kputs(path+1, &str);
 #endif
         }
@@ -452,7 +497,7 @@ static int filters_cache_genotypes(filter_t *flt, bcf1_t *line)
                 flt->cached_GT.nbuf = 0;
                 return -1;
             }
-            flt->cached_GT.mask[i] |= 1<<allele;
+            flt->cached_GT.mask[i] |= 1ULL<<allele;
         }
     }
     return 0;
@@ -616,6 +661,8 @@ static void filters_cmp_string_hash(token_t *atok, token_t *btok, token_t *rtok,
     }
     if ( rtok->tok_type!=TOK_EQ && rtok->tok_type!=TOK_NE )
         error("Only == and != operators are supported for strings read from a file\n");
+    if ( !btok->is_str )
+        error("Error: Lookup of values from a file is currently supported only for strings\n");
 
     // INFO
     if ( !btok->nsamples )
@@ -706,34 +753,48 @@ static void filters_cmp_id(token_t *atok, token_t *btok, token_t *rtok, bcf1_t *
     {
         token_t *tmp = atok; atok = btok; btok = tmp;
     }
-    if ( atok->hash )
+
+    char *id = line->d.id;
+    int pass = 0;
+
+    while ( id )
     {
-        if ( rtok->tok_type!=TOK_EQ && rtok->tok_type!=TOK_NE )
-            error("Only == and != operators are supported for strings read from a file\n");
+        char *ep = strchr(id,';');
+        if ( ep ) *ep = 0;
 
-        int ret = khash_str2int_has_key(atok->hash, line->d.id);
-        if ( rtok->tok_type==TOK_NE ) ret = ret ? 0 : 1;
-        rtok->pass_site = ret;
-        return;
+        if ( atok->hash )
+        {
+            if ( rtok->tok_type!=TOK_EQ && rtok->tok_type!=TOK_NE )
+                error("Only == and != operators are supported for strings read from a file\n");
+
+            pass = khash_str2int_has_key(atok->hash, id);
+        }
+        else
+        {
+            if ( !btok->str_value.l ) error("Error occurred while evaluating the expression\n");
+
+            if ( rtok->tok_type==TOK_EQ || rtok->tok_type==TOK_NE )
+                pass = strcmp(btok->str_value.s,id) ? 0 : 1;
+            else
+            {
+                if ( rtok->tok_type!=TOK_LIKE && rtok->tok_type!=TOK_NLIKE )
+                    error("Only the following operators are supported for querying ID: ==, !=, ~, !~; the operator type %d is not supported (%p %p)\n",
+                            rtok->tok_type,atok->regex,btok->regex);
+
+                regex_t *regex = atok->regex ? atok->regex : (btok->regex ? btok->regex : NULL);
+                if ( !regex ) error("fixme: regex initialization failed\n");
+                pass = regexec(regex,id, 0,NULL,0) ? 0 : 1;
+            }
+        }
+        if ( ep )
+        {
+            *ep = ';';
+            id = ep + 1;
+        }
+        if ( pass || !ep ) break;
     }
-
-    if ( !btok->str_value.l ) error("Error occurred while evaluating the expression\n");
-
-    if ( rtok->tok_type==TOK_EQ )
-        rtok->pass_site = strcmp(btok->str_value.s,line->d.id) ? 0 : 1;
-    else if ( rtok->tok_type==TOK_NE )
-        rtok->pass_site = strcmp(btok->str_value.s,line->d.id) ? 1 : 0;
-    else
-    {
-        if ( rtok->tok_type!=TOK_LIKE && rtok->tok_type!=TOK_NLIKE )
-            error("Only the following operators are supported for querying ID: ==, !=, ~, !~; the operator type %d is not supported (%p %p)\n",
-                rtok->tok_type,atok->regex,btok->regex);
-
-        regex_t *regex = atok->regex ? atok->regex : (btok->regex ? btok->regex : NULL);
-        if ( !regex ) error("fixme: regex initialization failed\n");
-        rtok->pass_site = regexec(regex,line->d.id, 0,NULL,0) ? 0 : 1;
-        if ( rtok->tok_type==TOK_NLIKE ) rtok->pass_site = rtok->pass_site ? 0 : 1;
-    }
+    if ( rtok->tok_type==TOK_NE || rtok->tok_type==TOK_NE) pass = pass ? 0 : 1;
+    rtok->pass_site = pass;
 }
 
 /**
@@ -741,7 +802,7 @@ static void filters_cmp_id(token_t *atok, token_t *btok, token_t *rtok, bcf1_t *
  *  @line:      BCF line
  *  @info_id:   tag ID, as returned by bcf_hdr_id2int
  *  @ivec:      0-based index to retrieve, -1 when single value is expected
- *  @vptr:      pointer to memory location of sufficient size to accomodate
+ *  @vptr:      pointer to memory location of sufficient size to accommodate
  *              info_id's type
  *
  *  The returned value is -1 if tag is not present, 0 if present but
@@ -755,15 +816,14 @@ static int bcf_get_info_value(bcf1_t *line, int info_id, int ivec, void *value)
     if ( j==line->n_info ) return -1;
 
     bcf_info_t *info = &line->d.info[j];
+    if ( ivec<0 ) ivec = 0;
+    if ( ivec>=info->len ) return 0;
     if ( info->len == 1 )
     {
         if ( info->type==BCF_BT_FLOAT ) *((double*)value) = info->v1.f;
         else if ( info->type==BCF_BT_INT8 || info->type==BCF_BT_INT16 || info->type==BCF_BT_INT32 ) *((int64_t*)value) = info->v1.i;
         return 1;
     }
-
-    if ( ivec<0 ) ivec = 0;
-    if ( ivec>=info->len) return 0;
 
     #define BRANCH(type_t, convert, is_missing, is_vector_end, out_type_t) { \
         uint8_t *p = info->vptr; \
@@ -979,7 +1039,7 @@ static void filters_set_format_int(filter_t *flt, bcf1_t *line, token_t *tok)
             int k, j = 0;
             for (k=0; k<nsrc1; k++) // source values are AD[0..nsrc1]
             {
-                if ( !(flt->cached_GT.mask[i] & (1<<k)) ) continue;
+                if ( !(flt->cached_GT.mask[i] & (1ULL<<k)) ) continue;
                 dst[j++] = src[k];
             }
             if ( !j ) { bcf_double_set_missing(dst[j]); j++; }
@@ -1064,7 +1124,7 @@ static void filters_set_format_float(filter_t *flt, bcf1_t *line, token_t *tok)
             int k, j = 0;
             for (k=0; k<nsrc1; k++) // source values are AF[0..nsrc1]
             {
-                if ( !(flt->cached_GT.mask[i] & (1<<k)) ) continue;
+                if ( !(flt->cached_GT.mask[i] & (1ULL<<k)) ) continue;
                 if ( bcf_float_is_missing(src[k]) )
                     bcf_double_set_missing(dst[j]);
                 else if ( bcf_float_is_vector_end(src[k]) )
@@ -1145,7 +1205,7 @@ static void filters_set_format_string(filter_t *flt, bcf1_t *line, token_t *tok)
             }
             else if ( tok->idx == -3 )  // given by GT index, e.g. AD[:GT]
             {
-                if ( flt->cached_GT.mask[i] & (1<<idx) ) keep = 1;
+                if ( flt->cached_GT.mask[i] & (1ULL<<idx) ) keep = 1;
             }
             else    // given as a list, e.g. AD[:0,3]
             {
@@ -1172,12 +1232,9 @@ static void filters_set_format_string(filter_t *flt, bcf1_t *line, token_t *tok)
 }
 static void _filters_set_genotype(filter_t *flt, bcf1_t *line, token_t *tok, int type)
 {
+    tok->nvalues = tok->str_value.l = 0;
     bcf_fmt_t *fmt = bcf_get_fmt(flt->hdr, line, "GT");
-    if ( !fmt )
-    {
-        tok->nvalues = tok->str_value.l = 0;
-        return;
-    }
+    if ( !fmt ) return;
 
     int i,j, nsmpl = bcf_hdr_nsamples(flt->hdr), nvals1 = type==2 ? 3 : 4;
     if ( tok->str_value.m <= nvals1*nsmpl )
@@ -1257,12 +1314,10 @@ static void filters_set_genotype4(filter_t *flt, bcf1_t *line, token_t *tok) { _
 
 static void filters_set_genotype_string(filter_t *flt, bcf1_t *line, token_t *tok)
 {
+    tok->nvalues = tok->str_value.l = 0;
     bcf_fmt_t *fmt = bcf_get_fmt(flt->hdr, line, "GT");
-    if ( !fmt )
-    {
-        tok->nvalues = 0;
-        return;
-    }
+    if ( !fmt ) return;
+
     int i, blen = 4, nsmpl = line->n_sample;
 
 gt_length_too_big:
@@ -1299,9 +1354,13 @@ static void filters_set_ilen(filter_t *flt, bcf1_t *line, token_t *tok)
     int i, rlen = strlen(line->d.allele[0]);
     for (i=1; i<line->n_allele; i++)
     {
+        if ( line->d.allele[i][0]=='<' )
+        {
+            bcf_double_set_missing(tok->values[i-1]);
+            continue;
+        }
         int alen = strlen(line->d.allele[i]);
-        if ( rlen==alen ) bcf_double_set_missing(tok->values[i-1]);
-        else tok->values[i-1] = alen - rlen;
+        tok->values[i-1] = alen - rlen;
     }
 }
 static void filters_set_ref_string(filter_t *flt, bcf1_t *line, token_t *tok)
@@ -1347,6 +1406,8 @@ static void filters_set_alt_string(filter_t *flt, bcf1_t *line, token_t *tok)
 }
 static void filters_set_nmissing(filter_t *flt, bcf1_t *line, token_t *tok)
 {
+    assert(tok->usmpl);
+
     bcf_unpack(line, BCF_UN_FMT);
     if ( !line->n_sample )
     {
@@ -1365,16 +1426,18 @@ static void filters_set_nmissing(filter_t *flt, bcf1_t *line, token_t *tok)
         return;
     }
 
-    int j,nmissing = 0;
+    int j,nsmpl = 0, nmissing = 0;
     #define BRANCH(type_t, convert, is_vector_end) { \
         for (i=0; i<line->n_sample; i++) \
         { \
+            if ( !tok->usmpl[i] ) continue; \
             uint8_t *ptr = fmt->p + i*fmt->size; \
+            nsmpl++; \
             for (j=0; j<fmt->n; j++) \
             { \
                 type_t val = convert(&ptr[j * sizeof(type_t)]); \
                 if ( val==is_vector_end ) break; \
-                if ( val==bcf_gt_missing ) { nmissing++; break; } \
+                if ( bcf_gt_is_missing(val) ) { nmissing++; break; } \
             } \
         } \
     }
@@ -1385,8 +1448,9 @@ static void filters_set_nmissing(filter_t *flt, bcf1_t *line, token_t *tok)
         default: fprintf(stderr,"todo: type %d\n", fmt->type); exit(1); break;
     }
     #undef BRANCH
-    tok->nvalues = 1;
-    tok->values[0] = tok->tag[0]=='N' ? nmissing : (double)nmissing / line->n_sample;
+    tok->nsamples = 0;
+    tok->nvalues  = 1;
+    tok->values[0] = tok->tag[0]=='N' ? nmissing : (nsmpl ? (double)nmissing / nsmpl : 0);
 }
 static int func_npass(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack, int nstack)
 {
@@ -1395,16 +1459,17 @@ static int func_npass(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stac
     if ( !tok->nsamples ) error("The function %s works with FORMAT fields\n", rtok->tag);
     assert(tok->usmpl);
 
-    int i, npass = 0;
+    int i, nsmpl = 0, npass = 0;
     for (i=0; i<tok->nsamples; i++)
     {
         if ( !tok->usmpl[i] ) continue;
+        nsmpl++;
         if ( tok->pass_samples[i] ) npass++;
     }
     hts_expand(double,1,rtok->mvalues,rtok->values);
     rtok->nsamples = 0;
     rtok->nvalues = 1;
-    rtok->values[0] = rtok->tag[0]=='N' ? npass : (line->n_sample ? 1.0*npass/line->n_sample : 0);
+    rtok->values[0] = rtok->tag[0]=='N' ? npass : (nsmpl ? 1.0*npass/nsmpl : 0);
 
     return 1;
 }
@@ -1413,73 +1478,190 @@ static void filters_set_nalt(filter_t *flt, bcf1_t *line, token_t *tok)
     tok->nvalues = 1;
     tok->values[0] = line->n_allele - 1;
 }
-static void filters_set_ac(filter_t *flt, bcf1_t *line, token_t *tok)
+#define CACHED flt->cached_site
+static int filters_cache_AC_stats(filter_t *flt, bcf1_t *line, int info_only)
 {
-    hts_expand(int32_t, line->n_allele, flt->mtmpi, flt->tmpi);
-    if ( !bcf_calc_ac(flt->hdr, line, flt->tmpi, BCF_UN_INFO|BCF_UN_FMT) )
+    if ( CACHED.line==line && CACHED.info_only==info_only ) return CACHED.n_samples > 0 ? 0 : -1;
+    CACHED.line = line;
+    CACHED.info_only = info_only;
+
+    if ( CACHED.m_als < line->n_allele )
     {
-        tok->nvalues = 0;
-        return;
+        CACHED.m_als = line->n_allele;
+        CACHED.AC = realloc(CACHED.AC,sizeof(*CACHED.AC)*CACHED.m_als);
+        CACHED.AF = realloc(CACHED.AF,sizeof(*CACHED.AF)*CACHED.m_als);
     }
-    int i, an = flt->tmpi[0];
-    for (i=1; i<line->n_allele; i++) an += flt->tmpi[i];
-    if ( !an )
+
+    int i,j;
+    if ( (info_only || !flt->sample_mask_set) && bcf_calc_ac(flt->hdr, line, CACHED.AC, BCF_UN_INFO)>0 )
     {
-        tok->nvalues = 0;
-        return;
+        // can reuse INFO/AC,AN etc and the INFO tags are available
+        CACHED.n_samples = line->n_sample;
+        CACHED.n_missing = -1;  // cannot determine n_missing from INFO
+        CACHED.AN = 0;
+        for (i=0; i<line->n_allele; i++) CACHED.AN += CACHED.AC[i];
+        for (i=0; i<line->n_allele; i++) CACHED.AF[i] = CACHED.AN ? (double)CACHED.AC[i]/CACHED.AN : 0;
+        return 0;
     }
-    flt->tmpi[0] = an;  // for filters_set_[mac|af|maf]
+
+    if ( info_only || !line->n_sample )
+    {
+        CACHED.n_samples = 0;
+        return -1;
+    }
+
+    CACHED.n_samples = flt->sample_mask_set ? flt->sample_mask_set : line->n_sample;
+    CACHED.n_missing = 0;
+    CACHED.AN = 0;
+    for (i=0; i<line->n_allele; i++) CACHED.AC[i] = 0;
+
+    int ngt = bcf_get_genotypes(flt->hdr, line, &flt->tmpi, &flt->mtmpi);
+    if ( ngt<=0 )
+    {
+        CACHED.n_samples = 0;
+        return -1;
+    }
+    int ngt1 = ngt/line->n_sample;
+    for (i=0; i<line->n_sample; i++)
+    {
+        if ( flt->sample_mask_set && !flt->sample_mask[i] ) continue;
+        int32_t *ptr = flt->tmpi + ngt1*i;
+        int is_missing = 1;
+        for (j=0; j<ngt1; j++)
+        {
+            if ( bcf_gt_is_missing(ptr[j]) ) continue;
+            if ( ptr[j]==bcf_int32_vector_end ) break;
+            int ial = bcf_gt_allele(ptr[j]);
+            if ( ial >= line->n_allele )
+            {
+                static int warned = 0;
+                if ( !warned )
+                {
+                    fprintf(stderr,"The allele index too large (%d), skipping GT parsing at this site %s:%"PRId64". "
+                                   "(This warning is printed only once.)\n", ial,bcf_seqname(flt->hdr,line),line->pos+1);
+                    warned = 1;
+                }
+                CACHED.n_samples = 0;
+                return -1;
+            }
+            CACHED.AC[ial]++;
+            CACHED.AN++;
+            is_missing = 0;
+        }
+        if ( is_missing ) CACHED.n_missing++;
+    }
+    for (i=0; i<line->n_allele; i++) CACHED.AF[i] = CACHED.AN ? (double)CACHED.AC[i]/CACHED.AN : 0;
+    return 0;
+}
+// INFO/AF as Number=R, NULL if not present or invalid
+static double *get_info_af(filter_t *flt, bcf1_t *line, token_t *tok)
+{
+    if ( !tok->info_only && flt->sample_mask_set ) return NULL;     // AF requested (rather than INFO/AF), and working with a sample subset - cannot use INFO/AF shortcut
+    if ( line->n_allele < 2 ) return NULL;
+    int i, n = bcf_get_info_float(flt->hdr, line, "AF", &flt->tmpf, &flt->mtmpf);
+    if ( n != line->n_allele - 1 ) return NULL;
+    hts_expand(double, line->n_allele, flt->minfo_af, flt->info_af);
+    double sum = 0;
+    for (i=0; i<n; i++)
+    {
+        if ( bcf_float_is_missing(flt->tmpf[i]) || bcf_float_is_vector_end(flt->tmpf[i]) ) return NULL;
+        if ( flt->tmpf[i] < 0 || flt->tmpf[i] > 1 ) return NULL;
+        flt->info_af[i+1] = flt->tmpf[i];
+        sum += flt->tmpf[i];
+    }
+    if ( sum > 1 + 1e-5 ) return NULL;  // tolerate float rounding errors
+    flt->info_af[0] = sum < 1 - 1e-5 ? 1 - sum : 0;
+    return flt->info_af;
+}
+static void filters_set_ac_af(filter_t *flt, bcf1_t *line, token_t *tok, int is_af)
+{
+    tok->nvalues = 0;
+    double *af = is_af ? get_info_af(flt,line,tok) : NULL;
+    if ( !af )
+    {
+        if ( filters_cache_AC_stats(flt,line,tok->info_only) || !CACHED.AN ) return;
+        af = CACHED.AF;
+    }
+
+    // Here tok->idx is relative to ALT, i.e. interpreted as VCF's Number=A
+    // Preserve the historical single zero value at sites without ALT.
+    int n = line->n_allele > 1 ? line->n_allele - 1 : 1;
+    int beg = 0, end = n - 1;
     if ( tok->idx>=0 )
     {
-        tok->nvalues = 1;
-        tok->values[0] = tok->idx+1<line->n_allele ? flt->tmpi[tok->idx+1] : 0;
+        if ( tok->idx>=n ) return;
+        beg = end = tok->idx;
     }
-    else if ( line->n_allele==1 )   // no ALT
+    else if ( tok->nidxs && tok->idxs[tok->nidxs-1]>=0 && end>=tok->nidxs )
+        end = tok->nidxs - 1;
+
+    hts_expand(double,end-beg+1,tok->mvalues,tok->values);
+    int i;
+    for (i=beg; i<=end; i++)
     {
-        tok->nvalues = 1;
-        tok->values[0] = 0;
+        if ( tok->idx<0 && i<tok->nidxs && !tok->idxs[i] ) continue;
+        tok->values[tok->nvalues++] = line->n_allele==1 ? 0 : is_af ? af[i+1] : CACHED.AC[i+1];
     }
-    else
-    {
-        hts_expand(double,line->n_allele,tok->mvalues,tok->values);
-        for (i=1; i<line->n_allele; i++)
-            tok->values[i-1] = flt->tmpi[i];
-        tok->nvalues = line->n_allele - 1;
-    }
+}
+static void filters_set_ac(filter_t *flt, bcf1_t *line, token_t *tok)
+{
+    filters_set_ac_af(flt,line,tok,0);
 }
 static void filters_set_an(filter_t *flt, bcf1_t *line, token_t *tok)
 {
-    filters_set_ac(flt,line,tok);
-    tok->values[0] = tok->nvalues ? flt->tmpi[0] : 0;
     tok->nvalues = 1;
+    if ( filters_cache_AC_stats(flt,line,tok->info_only)==0 )
+        tok->values[0] = CACHED.AN;
+    else if ( tok->info_only )
+        tok->nvalues = 0;   // INFO/AN absent
+    else
+        tok->values[0] = 0;
 }
 static void filters_set_mac(filter_t *flt, bcf1_t *line, token_t *tok)
 {
-    filters_set_ac(flt,line,tok);
-    if ( !tok->nvalues ) return;
-    int i, an = flt->tmpi[0];
-    for (i=0; i<tok->nvalues; i++)
-        if ( tok->values[i] > an*0.5 ) tok->values[i] = an - tok->values[i];
+    if ( filters_cache_AC_stats(flt,line,tok->info_only)!=0 || !CACHED.AN )
+    {
+        tok->nvalues = 0;
+        return;
+    }
+
+    tok->nvalues = 1;
+    int i, min = INT_MAX;
+    for (i=0; i<line->n_allele; i++)
+        if ( CACHED.AC[i] && CACHED.AC[i] < min ) min = CACHED.AC[i];
+
+    if ( !min ) tok->nvalues = 0;
+    else if ( min==CACHED.AN ) tok->values[0] = 0;
+    else tok->values[0] = min;
 }
 static void filters_set_af(filter_t *flt, bcf1_t *line, token_t *tok)
 {
-    filters_set_ac(flt,line,tok);
-    if ( !tok->nvalues ) return;
-    int i, an = flt->tmpi[0];
-    for (i=0; i<tok->nvalues; i++)
-        tok->values[i] /= (double)an;
+    filters_set_ac_af(flt,line,tok,1);
 }
 static void filters_set_maf(filter_t *flt, bcf1_t *line, token_t *tok)
 {
-    filters_set_ac(flt,line,tok);
-    if ( !tok->nvalues ) return;
-    int i, an = flt->tmpi[0];
-    for (i=0; i<tok->nvalues; i++)
+    double *af = get_info_af(flt,line,tok);
+    if ( !af )
     {
-        tok->values[i] /= (double)an;
-        if ( tok->values[i] > 0.5 ) tok->values[i] = 1 - tok->values[i];
+        if ( filters_cache_AC_stats(flt,line,tok->info_only)!=0 || !CACHED.AN )
+        {
+            tok->nvalues = 0;
+            return;
+        }
+        af = CACHED.AF;
     }
+
+    tok->nvalues = 1;
+    int i;
+    double min = INFINITY;
+    for (i=0; i<line->n_allele; i++)
+        if ( af[i] && af[i] < min ) min = af[i];
+
+    if ( !min ) tok->nvalues = 0;
+    else if ( min==1 ) tok->values[0] = 0;
+    else tok->values[0] = min;
 }
+#undef CACHED
 
 static int func_max(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack, int nstack)
 {
@@ -1726,7 +1908,7 @@ static int func_median(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **sta
 static int func_smpl_median(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack, int nstack)
 {
     token_t *tok = stack[nstack - 1];
-    if ( !tok->nsamples ) return func_avg(flt,line,rtok,stack,nstack);
+    if ( !tok->nsamples ) return func_median(flt,line,rtok,stack,nstack);
     rtok->nsamples = tok->nsamples;
     rtok->nvalues  = tok->nsamples;
     rtok->nval1 = 1;
@@ -1804,7 +1986,7 @@ static int func_stddev(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **sta
 static int func_smpl_stddev(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack, int nstack)
 {
     token_t *tok = stack[nstack - 1];
-    if ( !tok->nsamples ) return func_avg(flt,line,rtok,stack,nstack);
+    if ( !tok->nsamples ) return func_stddev(flt,line,rtok,stack,nstack);
     rtok->nsamples = tok->nsamples;
     rtok->nvalues  = tok->nsamples;
     rtok->nval1 = 1;
@@ -1876,7 +2058,7 @@ static int func_sum(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack,
 static int func_smpl_sum(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack, int nstack)
 {
     token_t *tok = stack[nstack - 1];
-    if ( !tok->nsamples ) return func_avg(flt,line,rtok,stack,nstack);
+    if ( !tok->nsamples ) return func_sum(flt,line,rtok,stack,nstack);
     rtok->nsamples = tok->nsamples;
     rtok->nvalues  = tok->nsamples;
     rtok->nval1 = 1;
@@ -1902,6 +2084,33 @@ static int func_smpl_sum(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **s
         else bcf_double_set_missing(rtok->values[i]);
     }
     return 1;
+}
+static int func_select_samples(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack, int nstack)
+{
+    if ( nstack<2 ) error("Could not parse the expression: %s\n", flt->str);
+    token_t *tok = stack[nstack-2], *sel = stack[nstack-1];
+    if ( !tok->nsamples || tok->is_str )
+        error("Sample selection requires a numeric FORMAT expression: %s\n", flt->str);
+
+    // Apply the selection only to this aggregate, preserving the input sample mask.
+    token_t tmp = *tok;
+    if ( !rtok->usmpl ) rtok->usmpl = (uint8_t*) malloc(tok->nsamples);
+    int i;
+    for (i=0; i<tok->nsamples; i++)
+        rtok->usmpl[i] = tok->usmpl[i] && (sel->nsamples ? sel->pass_samples[i] : sel->pass_site);
+    tmp.usmpl = rtok->usmpl;
+    stack[nstack-2] = &tmp;
+    switch ( rtok->tok_type )
+    {
+        case TOK_MAX:    func_max(flt,line,rtok,stack,nstack-1); break;
+        case TOK_MIN:    func_min(flt,line,rtok,stack,nstack-1); break;
+        case TOK_AVG:    func_avg(flt,line,rtok,stack,nstack-1); break;
+        case TOK_MEDIAN: func_median(flt,line,rtok,stack,nstack-1); break;
+        case TOK_STDEV:  func_stddev(flt,line,rtok,stack,nstack-1); break;
+        case TOK_SUM:    func_sum(flt,line,rtok,stack,nstack-1); break;
+    }
+    stack[nstack-2] = tok;
+    return 2;
 }
 static int func_abs(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack, int nstack)
 {
@@ -1976,6 +2185,34 @@ static int func_count(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stac
     rtok->values[0] = cnt;
     return 1;
 }
+static int func_smpl_count(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack, int nstack)
+{
+    token_t *tok = stack[nstack - 1];
+    if ( !tok->nsamples ) return func_count(flt,line,rtok,stack,nstack);
+    rtok->nsamples = tok->nsamples;
+    rtok->nvalues  = tok->nsamples;
+    rtok->nval1 = 1;
+    hts_expand(double,rtok->nvalues,rtok->mvalues,rtok->values);
+    assert(tok->usmpl);
+    if ( !rtok->usmpl ) rtok->usmpl = (uint8_t*) malloc(tok->nsamples);
+    memcpy(rtok->usmpl, tok->usmpl, tok->nsamples);
+    int i,j;
+    if ( tok->nsamples )
+    {
+        // raw number of values in a FMT tag, e.g. COUNT(FMT/TAG)
+        if ( tok->is_str ) error("todo: Type=String for COUNT on FORMAT fields?\n");
+        for (i=0; i<tok->nsamples; i++)
+        {
+            if ( !tok->usmpl[i] ) continue;
+            int cnt = 0;
+            double *ptr = tok->values + i*tok->nval1;
+            for (j=0; j<tok->nval1; j++)
+                if ( !bcf_double_is_missing_or_vector_end(ptr[j]) ) cnt++;
+            rtok->values[i] = cnt;
+        }
+    }
+    return 1;
+}
 static int func_strlen(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack, int nstack)
 {
     token_t *tok = stack[nstack - 1];
@@ -2013,18 +2250,153 @@ static int func_strlen(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **sta
     }
     return 1;
 }
-static inline double calc_binom(int na, int nb)
+static int func_fisher(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack, int nstack)
 {
-    if ( na==0 && nb==0 ) return -1;
-    if ( na==nb ) return 1;
+    int i, istack = nstack - rtok->nargs;
+    token_t *tok  = stack[istack];
+    token_t *tok2 = istack+2==nstack ? stack[istack+1] : NULL;
+    if ( !tok->nsamples )
+    {
+        // INFO tag, such as DP4
+        rtok->nvalues  = 1;
+        hts_expand(double, rtok->nvalues, rtok->mvalues, rtok->values);
+        double *n11 = NULL, *n12 = NULL, *n21 = NULL, *n22 = NULL;
+        if ( istack+1==nstack )
+        {
+            // only one tag, expecting four values: binom(INFO/DP4)
+            if ( tok->nvalues==4 )
+            {
+                n11 = &tok->values[0];
+                n12 = &tok->values[1];
+                n21 = &tok->values[2];
+                n22 = &tok->values[3];
+            }
+        }
+        else if ( istack+2==nstack )
+        {
+            // two tags, expecting two values in each: binom(INFO/ADF[0,2],INFO/ADR[0,2])
+            if ( tok->nvalues>=2 && tok2->nvalues>=2 )
+            {
+                n11 = &tok->values[0];
+                n21 = &tok->values[1];
+                n12 = &tok2->values[0];
+                n22 = &tok2->values[1];
+            }
+        }
+        if ( !n11 || !n12 || !n21 || !n22
+                || bcf_double_is_missing_or_vector_end(n11[0])
+                || bcf_double_is_missing_or_vector_end(n12[0])
+                || bcf_double_is_missing_or_vector_end(n21[0])
+                || bcf_double_is_missing_or_vector_end(n22[0]) ) bcf_double_set_missing(rtok->values[0]);
+        else
+        {
+            double left,right,two;
+            kt_fisher_exact(n11[0],n12[0],n21[0],n22[0], &left, &right, &two);
+            rtok->values[0] = two;
+        }
+    }
+    else
+    {
+        rtok->nval1    = 1;
+        rtok->nvalues  = tok->nsamples;
+        rtok->nsamples = tok->nsamples;
+        hts_expand(double, rtok->nvalues, rtok->mvalues, rtok->values);
+        assert(tok->usmpl);
+        if ( !rtok->usmpl ) rtok->usmpl = (uint8_t*) malloc(tok->nsamples);
+        memcpy(rtok->usmpl, tok->usmpl, tok->nsamples);
 
-    // kfunc.h implements kf_betai, which is the regularized beta function  P(X<=k/N;p) = I_{1-p}(N-k,k+1)
-
-    double pval = na < nb ? kf_betai(nb, na + 1, 0.5) : kf_betai(na, nb + 1, 0.5);
-    pval *= 2;
-    if ( pval>1 ) pval = 1;     // this can happen, machine precision error, eg. kf_betai(1,0,0.5)
-
-    return pval;
+        if ( istack+1==nstack && tok->nval1==4 )
+        {
+            // only one tag, expecting four values: fisher(FORMAT/DP4)
+            for (i=0; i<rtok->nsamples; i++)
+            {
+                if ( !rtok->usmpl[i] ) continue;
+                double *n11 = tok->values + tok->nval1*i;
+                double *n12 = tok->values + tok->nval1*i+1;
+                double *n21 = tok->values + tok->nval1*i+2;
+                double *n22 = tok->values + tok->nval1*i+3;
+                if ( !n11 || !n12 || !n21 || !n22
+                        || bcf_double_is_missing_or_vector_end(n11[0])
+                        || bcf_double_is_missing_or_vector_end(n12[0])
+                        || bcf_double_is_missing_or_vector_end(n21[0])
+                        || bcf_double_is_missing_or_vector_end(n22[0]) ) bcf_double_set_missing(rtok->values[i]);
+                else
+                {
+                    double left,right,two;
+                    kt_fisher_exact(n11[0],n12[0],n21[0],n22[0], &left, &right, &two);
+                    rtok->values[i] = two;
+                }
+            }
+        }
+        else if ( istack+2==nstack && tok->vl_len==BCF_VL_R && tok2->vl_len==BCF_VL_R && tok->nuidxs+tok2->nuidxs==4 )
+        {
+            // two Number=R tags with explicit indices, e.g. fisher(FORMAT/ADF[:0,1],FORMAT/ADR[:0,1])
+            for (i=0; i<rtok->nsamples; i++)
+            {
+                if ( !rtok->usmpl[i] ) continue;
+                double *n11 = tok->values + tok->nval1*i;
+                double *n12 = tok->values + tok->nval1*i+1;
+                double *n21 = tok2->values + tok2->nval1*i;
+                double *n22 = tok2->values + tok2->nval1*i+1;
+                if ( !n11 || !n12 || !n21 || !n22
+                        || bcf_double_is_missing_or_vector_end(n11[0])
+                        || bcf_double_is_missing_or_vector_end(n12[0])
+                        || bcf_double_is_missing_or_vector_end(n21[0])
+                        || bcf_double_is_missing_or_vector_end(n22[0]) ) bcf_double_set_missing(rtok->values[i]);
+                else
+                {
+                    double left,right,two;
+                    kt_fisher_exact(n11[0],n12[0],n21[0],n22[0], &left, &right, &two);
+                    rtok->values[i] = two;
+                }
+            }
+        }
+        else if ( istack+2==nstack && tok->vl_len==BCF_VL_R && tok2->vl_len==BCF_VL_R )
+        {
+            // two Number=R tags, fisher(FORMAT/ADF,FORMAT/ADR), take thae ALT allele index from GT
+            int ngt = bcf_get_genotypes(flt->hdr, line, &flt->tmpi, &flt->mtmpi);
+            int max_ploidy = ngt/line->n_sample;
+            if ( ngt <= 0 || max_ploidy < 2 ) // GT not present or not diploid, cannot set
+            {
+                for (i=0; i<rtok->nsamples; i++)
+                    if ( rtok->usmpl[i] ) bcf_double_set_missing(rtok->values[i]);
+                return rtok->nargs;
+            }
+            for (i=0; i<rtok->nsamples; i++)
+            {
+                if ( !rtok->usmpl[i] ) continue;
+                int32_t *ptr = flt->tmpi + i*max_ploidy;
+                if ( bcf_gt_is_missing(ptr[0]) || bcf_gt_is_missing(ptr[1]) || ptr[1]==bcf_int32_vector_end )
+                {
+                    bcf_double_set_missing(rtok->values[i]);
+                    continue;
+                }
+                int idx1 = bcf_gt_allele(ptr[0]);
+                int idx2 = bcf_gt_allele(ptr[1]);
+                if ( idx1>=line->n_allele ) error("Incorrect allele index at %s:%"PRId64", sample %s\n", bcf_seqname(flt->hdr,line),(int64_t) line->pos+1,flt->hdr->samples[i]);
+                if ( idx2>=line->n_allele ) error("Incorrect allele index at %s:%"PRId64", sample %s\n", bcf_seqname(flt->hdr,line),(int64_t) line->pos+1,flt->hdr->samples[i]);
+                double *vals  = tok->values + tok->nval1*i;
+                double *vals2 = tok2->values + tok2->nval1*i;
+                double *n11 = &vals[idx1];
+                double *n12 = &vals[idx2];
+                double *n21 = &vals2[idx1];
+                double *n22 = &vals2[idx2];
+                if ( !n11 || !n12 || !n21 || !n22
+                        || bcf_double_is_missing_or_vector_end(n11[0])
+                        || bcf_double_is_missing_or_vector_end(n12[0])
+                        || bcf_double_is_missing_or_vector_end(n21[0])
+                        || bcf_double_is_missing_or_vector_end(n22[0]) )
+                {
+                    bcf_double_set_missing(rtok->values[i]);
+                    continue;
+                }
+                double left,right,two;
+                kt_fisher_exact(n11[0],n12[0],n21[0],n22[0], &left, &right, &two);
+                rtok->values[i] = two;
+            }
+        }
+    }
+    return rtok->nargs;
 }
 static int func_binom(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack, int nstack)
 {
@@ -2093,7 +2465,7 @@ static int func_binom(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stac
                     bcf_double_set_missing(rtok->values[i]);
                     continue;
                 }
-                rtok->values[i] = calc_binom(vals[idx1],vals[idx2]);
+                rtok->values[i] = calc_binom_two_sided(vals[idx1],vals[idx2],0.5);
                 if ( rtok->values[i] < 0 )
                 {
                     bcf_double_set_missing(rtok->values[i]);
@@ -2117,7 +2489,7 @@ static int func_binom(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stac
                     bcf_double_set_missing(rtok->values[i]);
                     continue;
                 }
-                rtok->values[i] = calc_binom(ptr1[0],ptr2[0]);
+                rtok->values[i] = calc_binom_two_sided(ptr1[0],ptr2[0],0.5);
                 if ( rtok->values[i] < 0 )
                 {
                     bcf_double_set_missing(rtok->values[i]);
@@ -2156,7 +2528,7 @@ static int func_binom(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stac
             bcf_double_set_missing(rtok->values[0]);
         else
         {
-            rtok->values[0] = calc_binom(ptr1[0],ptr2[0]);
+            rtok->values[0] = calc_binom_two_sided(ptr1[0],ptr2[0],0.5);
             if ( rtok->values[0] < 0 )
                 bcf_double_set_missing(rtok->values[0]);
         }
@@ -2171,7 +2543,6 @@ static int func_phred(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stac
     rtok->nsamples = tok->nsamples;
     rtok->nval1 = tok->nval1;
     memcpy(rtok->pass_samples, tok->pass_samples, rtok->nsamples*sizeof(*rtok->pass_samples));
-    assert(tok->usmpl);
     if ( !rtok->usmpl )
     {
         rtok->usmpl = (uint8_t*) malloc(tok->nsamples*sizeof(*rtok->usmpl));
@@ -2437,7 +2808,7 @@ static int vector_logic_and(filter_t *filter, bcf1_t *line, token_t *rtok, token
 // The problem is that the implementation truncates the number of fields, filling
 // usually fewer than the original number of per-sample values. This is fixed by
 // adding an exception that makes the code aware of this: the GT indexing can be
-// recognised by haveing tok->idx==-3
+// recognised by having tok->idx==-3
 #define CMP_VECTORS(atok,btok,_rtok,CMP_OP,missing_logic) \
 { \
     token_t *rtok = _rtok; \
@@ -2600,20 +2971,24 @@ static int vector_logic_and(filter_t *filter, bcf1_t *line, token_t *rtok, token
         } \
     } \
 }
-static int _regex_vector_strings(regex_t *regex, char *str, size_t len, int logic, int *missing_logic)
+// Returns true if any comma-separated element satisfies the ~ or !~ comparison.
+static int _regex_vector_strings(regex_t *regex, char *str, size_t len, int logic)
 {
     char *end = str + len;
     while ( str < end && *str )
     {
         char *mid = str;
         while ( mid < end && *mid && *mid!=',' ) mid++;
-        int miss = mid - str == 1 && str[0]=='.' ? 1 : 0;
-        if ( miss && missing_logic[miss] ) return 1;
-        char tmp = *mid; *mid = 0;
+
+        // Temporarily terminate this element for regexec().
+        char tmp = *mid;
+        *mid = 0;
         int match = regexec(regex, str, 0,NULL,0) ? 0 : 1;
         *mid = tmp;
+
         if ( logic==TOK_NLIKE ) match = match ? 0 : 1;
         if ( match ) return 1;
+
         if ( !*mid ) break;
         str = mid + 1;
     }
@@ -2678,6 +3053,10 @@ static void cmp_vector_strings(token_t *atok, token_t *btok, token_t *rtok)
     assert( !atok->nsamples || !btok->nsamples );
     assert( (!regex && (logic==TOK_EQ || logic==TOK_NE)) || (regex && (logic==TOK_LIKE || logic==TOK_NLIKE)) );
 
+    // missing_logic[x]:
+    //   0 .. can any comparison involving missing values pass?
+    //   1 .. result when exactly one operand is missing
+    //   2 .. result when both operands are missing
     int missing_logic[] = {0,0,0};
     if ( logic==TOK_EQ || logic==TOK_LIKE ) missing_logic[0] = missing_logic[2] = 1;
     else if ( logic==TOK_NE || logic==TOK_NLIKE ) missing_logic[0] = missing_logic[1] = 1;
@@ -2696,7 +3075,7 @@ static void cmp_vector_strings(token_t *atok, token_t *btok, token_t *rtok)
         else
         {
             token_t *tok = atok->regex ? btok : atok;
-            rtok->pass_site = _regex_vector_strings(regex, tok->str_value.s, tok->str_value.l, logic, missing_logic);
+            rtok->pass_site = _regex_vector_strings(regex, tok->str_value.s, tok->str_value.l, logic);
         }
         return;
     }
@@ -2741,7 +3120,7 @@ static void cmp_vector_strings(token_t *atok, token_t *btok, token_t *rtok)
         if ( !rtok->usmpl[i] ) continue;
         int match;
         if ( regex )
-            match = _regex_vector_strings(regex, xtok->str_value.s + i*xtok->nval1, xtok->nval1, logic, missing_logic);
+            match = _regex_vector_strings(regex, xtok->str_value.s + i*xtok->nval1, xtok->nval1, logic);
         else
             match = _match_vector_strings(xtok->str_value.s + i*xtok->nval1, xtok->nval1, ytok->str_value.s, ytok->str_value.l, logic, missing_logic);
         if ( match ) { rtok->pass_samples[i] = 1; rtok->pass_site = 1; }
@@ -2931,20 +3310,40 @@ static void parse_tag_idx(bcf_hdr_t *hdr, int is_fmt, char *tag, char *tag_idx, 
         for (i=0; i<tok->nidxs; i++) if ( tok->idxs[i] ) tok->nuidxs++;
     }
 }
-static int max_ac_an_unpack(bcf_hdr_t *hdr)
+static int hdr_info_type(bcf_hdr_t *hdr, const char *tag)
 {
-    int hdr_id = bcf_hdr_id2int(hdr,BCF_DT_ID,"AC");
-    if ( hdr_id<0 ) return BCF_UN_FMT;
-    if ( !bcf_hdr_idinfo_exists(hdr,BCF_HL_INFO,hdr_id) ) return BCF_UN_FMT;
-
-    hdr_id = bcf_hdr_id2int(hdr,BCF_DT_ID,"AN");
-    if ( hdr_id<0 ) return BCF_UN_FMT;
-    if ( !bcf_hdr_idinfo_exists(hdr,BCF_HL_INFO,hdr_id) ) return BCF_UN_FMT;
-
-    return BCF_UN_INFO;
+    int id = bcf_hdr_id2int(hdr,BCF_DT_ID,tag);
+    if ( id<0 || !bcf_hdr_idinfo_exists(hdr,BCF_HL_INFO,id) ) return -1;
+    return bcf_hdr_id2type(hdr,BCF_HL_INFO,id);
+}
+// INFO/AF,AC,AN of the expected type are read by the builtin AF,AC,AN setters, see filters_cache_AC_stats()
+static int is_std_ac_af_tag(bcf_hdr_t *hdr, int hdr_id, const char *tag)
+{
+    if ( !bcf_hdr_idinfo_exists(hdr,BCF_HL_INFO,hdr_id) ) return 0;
+    int type = bcf_hdr_id2type(hdr,BCF_HL_INFO,hdr_id);
+    if ( !strcasecmp(tag,"AF") ) return type==BCF_HT_REAL;
+    if ( !strcasecmp(tag,"AC") || !strcasecmp(tag,"AN") ) return type==BCF_HT_INT;
+    return 0;
+}
+// AF,MAF,AC,AN,MAC are calculated from FORMAT/GT when INFO is absent, unless the INFO/ prefix is given
+static void init_ac_af_tok(filter_t *filter, token_t *tok, const char *tag, int info_prefix)
+{
+    if ( !info_prefix )
+    {
+        filter->max_unpack |= BCF_UN_FMT;
+        return;
+    }
+    int has_ac_an = hdr_info_type(filter->hdr,"AC")==BCF_HT_INT && hdr_info_type(filter->hdr,"AN")==BCF_HT_INT;
+    int is_af = !strcmp(tag,"AF") || !strcmp(tag,"MAF");
+    if ( !has_ac_an && !(is_af && hdr_info_type(filter->hdr,"AF")==BCF_HT_REAL) )
+        error("Error: INFO/%s requires %s defined in the VCF header. Use \"%s\" instead of \"INFO/%s\" to calculate it from FORMAT/GT\n",
+            tag, is_af ? "INFO/AF, or INFO/AC and INFO/AN," : "INFO/AC and INFO/AN", tag,tag);
+    tok->info_only = 1;
+    filter->max_unpack |= BCF_UN_INFO;
 }
 static int filters_init1_ext(filter_t *filter, char *str, int len, token_t *tok)
 {
+    tok->vl_len   = BCF_VL_FIXED;
     tok->hl_type  = -1;
     tok->ht_type  = -1;
     tok->tok_type  = TOK_VAL;
@@ -2959,8 +3358,17 @@ static int filters_init1_ext(filter_t *filter, char *str, int len, token_t *tok)
     filter->ext[filter->n_ext-1] = tok->ht_type;
     return 0;
 }
+static void init_usmpl(filter_t *flt, token_t *tok)
+{
+    if ( tok->nsamples ) return;
+    int i;
+    tok->nsamples = bcf_hdr_nsamples(flt->hdr);
+    tok->usmpl = (uint8_t*) malloc(tok->nsamples);
+    for (i=0; i<tok->nsamples; i++) tok->usmpl[i] = 1;
+}
 static int filters_init1(filter_t *filter, char *str, int len, token_t *tok)
 {
+    tok->vl_len   = BCF_VL_FIXED;
     tok->ht_type  = -1;
     tok->hl_type  = -1;
     tok->tok_type  = TOK_VAL;
@@ -3000,7 +3408,7 @@ static int filters_init1(filter_t *filter, char *str, int len, token_t *tok)
         for (i=0; i<n; i++)
         {
             char *se = list[i];
-            while ( *se && !isspace(*se) ) se++;
+            while ( *se && !isspace_c(*se) ) se++;
             *se = 0;
             if ( !khash_str2int_has_key(tok->hash,list[i]) )
                 khash_str2int_inc(tok->hash,list[i]);
@@ -3011,12 +3419,12 @@ static int filters_init1(filter_t *filter, char *str, int len, token_t *tok)
         return 0;
     }
 
-    int is_fmt = -1;
+    int is_fmt = -1, info_prefix = 0;
     if ( !strncasecmp(str,"FMT/",4) ) { str += 4; len -= 4; is_fmt = 1; }
     else if ( !strncasecmp(str,"FORMAT/",7) ) { str += 7; len -= 7; is_fmt = 1; }
     else
     {
-        if ( !strncasecmp(str,"INFO/",5) ) { is_fmt = 0; str += 5; len -= 5; }
+        if ( !strncasecmp(str,"INFO/",5) ) { is_fmt = 0; str += 5; len -= 5; info_prefix = 1; }
         else if ( !strncasecmp(str,"QUAL",len) || !strncmp(str,"%QUAL",len) /* for backward compatibility */ )
         {
             tok->setter = filters_set_qual;
@@ -3109,6 +3517,7 @@ static int filters_init1(filter_t *filter, char *str, int len, token_t *tok)
             tok->setter = &filters_set_nmissing;
             tok->tag = strdup("N_MISSING");
             tok->ht_type = BCF_HT_INT;
+            init_usmpl(filter,tok);
             return 0;
         }
         else if ( !strncasecmp(str,"F_MISSING",len) )
@@ -3117,6 +3526,7 @@ static int filters_init1(filter_t *filter, char *str, int len, token_t *tok)
             tok->setter = &filters_set_nmissing;
             tok->tag = strdup("F_MISSING");
             tok->ht_type = BCF_HT_REAL;
+            init_usmpl(filter,tok);
             return 0;
         }
     }
@@ -3143,21 +3553,17 @@ static int filters_init1(filter_t *filter, char *str, int len, token_t *tok)
         }
         if ( is_fmt==-1 ) is_fmt = 0;
     }
+    if ( !is_fmt && tok->hdr_id>=0 && is_std_ac_af_tag(filter->hdr,tok->hdr_id,tmp.s) ) tok->hdr_id = -1;
     if ( is_array )
     {
         parse_tag_idx(filter->hdr, is_fmt, tmp.s, tmp.s+is_array, tok);
-        if ( tok->idx==-3 && bcf_hdr_id2length(filter->hdr,BCF_HL_FMT,tok->hdr_id)!=BCF_VL_R )
+        if ( tok->idx==-3 && (!is_fmt || tok->hdr_id<0 || bcf_hdr_id2length(filter->hdr,BCF_HL_FMT,tok->hdr_id)!=BCF_VL_R) )
             error("Error: GT subscripts can be used only with Number=R tags\n");
     }
-    else if ( is_fmt && !tok->nsamples )
-    {
-        int i;
-        tok->nsamples = bcf_hdr_nsamples(filter->hdr);
-        tok->usmpl = (uint8_t*) malloc(tok->nsamples);
-        for (i=0; i<tok->nsamples; i++) tok->usmpl[i] = 1;
-    }
+    else if ( is_fmt ) init_usmpl(filter,tok);
 
     tok->hl_type = is_fmt ? BCF_HL_FMT : BCF_HL_INFO;
+    if ( tok->hdr_id >= 0 ) tok->vl_len = bcf_hdr_id2length(filter->hdr,tok->hl_type,tok->hdr_id);
     if ( is_fmt ) filter->max_unpack |= BCF_UN_FMT;
     if ( tok->hdr_id>=0 )
     {
@@ -3237,7 +3643,7 @@ static int filters_init1(filter_t *filter, char *str, int len, token_t *tok)
     }
     else if ( !strcasecmp(tmp.s,"AN") )
     {
-        filter->max_unpack |= BCF_UN_FMT;
+        init_ac_af_tok(filter,tok,"AN",info_prefix);
         tok->setter = &filters_set_an;
         tok->tag = strdup("AN");
         tok->ht_type = BCF_HT_INT;
@@ -3246,16 +3652,17 @@ static int filters_init1(filter_t *filter, char *str, int len, token_t *tok)
     }
     else if ( !strcasecmp(tmp.s,"AC") )
     {
-        filter->max_unpack |= BCF_UN_FMT;
+        init_ac_af_tok(filter,tok,"AC",info_prefix);
         tok->setter = &filters_set_ac;
         tok->tag = strdup("AC");
+        if ( !is_array) tok->idx = -2;
         tok->ht_type = BCF_HT_INT;
         free(tmp.s);
         return 0;
     }
     else if ( !strcasecmp(tmp.s,"MAC") )
     {
-        filter->max_unpack |= max_ac_an_unpack(filter->hdr);
+        init_ac_af_tok(filter,tok,"MAC",info_prefix);
         tok->setter = &filters_set_mac;
         tok->tag = strdup("MAC");
         tok->ht_type = BCF_HT_INT;
@@ -3264,16 +3671,17 @@ static int filters_init1(filter_t *filter, char *str, int len, token_t *tok)
     }
     else if ( !strcasecmp(tmp.s,"AF") )
     {
-        filter->max_unpack |= max_ac_an_unpack(filter->hdr);
+        init_ac_af_tok(filter,tok,"AF",info_prefix);
         tok->setter = &filters_set_af;
         tok->tag = strdup("AF");
+        if ( !is_array) tok->idx = -2;
         tok->ht_type = BCF_HT_REAL;
         free(tmp.s);
         return 0;
     }
     else if ( !strcasecmp(tmp.s,"MAF") )
     {
-        filter->max_unpack |= max_ac_an_unpack(filter->hdr);
+        init_ac_af_tok(filter,tok,"MAF",info_prefix);
         tok->setter = &filters_set_maf;
         tok->tag = strdup("MAF");
         tok->ht_type = BCF_HT_REAL;
@@ -3342,7 +3750,7 @@ static void filter_debug_print(token_t *toks, token_t **tok_ptrs, int ntoks)
 
 static void str_to_lower(char *str)
 {
-    while ( *str ) { *str = tolower(*str); str++; }
+    while ( *str ) { *str = tolower_c(*str); str++; }
 }
 static int perl_exec(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack, int nstack)
 {
@@ -3407,7 +3815,7 @@ static int perl_exec(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack
 static void perl_init(filter_t *filter, char **str)
 {
     char *beg = *str;
-    while ( *beg && isspace(*beg) ) beg++;
+    while ( *beg && isspace_c(*beg) ) beg++;
     if ( !*beg ) return;
     if ( strncasecmp("perl:", beg, 5) ) return;
 #if ENABLE_PERL_FILTERS
@@ -3492,6 +3900,49 @@ static void determine_ext_types(filter_t *filter, int ntok, token_t *tok)
     }
 }
 
+// Same as hts_readlist but recognizes brackets, () and [], and does not split by comma inside
+// Possible todo: the escaping is simplistic, does not check the syntax, so "([)]" is not distinguishable from "([])"
+char **parse_tag_list(const char *string, int *_n)
+{
+    *_n = 0;
+    unsigned int m = 0, n = 0;
+    char **s = 0, **s_new;
+    const char *q = string, *p = string;
+    int escape_bracket = 0;
+    while ( 1 )
+    {
+        if ((*p == ',' && !escape_bracket) || *p == 0)
+        {
+            if (hts_resize(char*, n + 1, &m, &s, 0) < 0)
+                goto err;
+            s[n] = (char*)calloc(p - q + 1, 1);
+            if (!s[n])
+                goto err;
+            strncpy(s[n++], q, p - q);
+            q = p + 1;
+        }
+        if ( !*p ) break;
+        if ( *p=='[' || *p=='(' ) escape_bracket++;
+        if ( (*p==']' || *p==')') && escape_bracket ) escape_bracket--;
+        p++;
+    }
+
+    // Try to shrink s to the minimum size needed
+    s_new = (char**)realloc(s, n * sizeof(char*));
+    if (!s_new)
+        goto err;
+
+    s = s_new;
+    assert(n < INT_MAX); // hts_resize() should ensure this
+    *_n = n;
+    return s;
+
+err:
+    for (m = 0; m < n; m++)
+        free(s[m]);
+    free(s);
+    return NULL;
+}
 
 // Parse filter expression and convert to reverse polish notation. Dijkstra's shunting-yard algorithm
 static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error)
@@ -3525,6 +3976,21 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
             hts_expand0(token_t, nops, mops, ops);
             ops[nops-1].tok_type = ret;
         }
+        else if ( ret==TOK_COMMA )
+        {
+            if ( last_op!=TOK_VAL && last_op!=TOK_RGT ) error("Could not parse the expression: %s\n", str);
+            while ( nops>0 && ops[nops-1].tok_type!=TOK_LFT )
+            {
+                nout++;
+                hts_expand0(token_t, nout, mout, out);
+                out[nout-1] = ops[nops-1];
+                memset(&ops[nops-1],0,sizeof(token_t));
+                nops--;
+            }
+            if ( nops<2 || !is_aggregate(ops[nops-2].tok_type) || ops[nops-2].nargs )
+                error("Sample selection is supported only as the second argument of MAX, MIN, AVG, MEAN, MEDIAN, STDEV, SUM: %s\n", str);
+            ops[nops-2].nargs = 2;
+        }
         else if ( ret==TOK_RGT )    // right bracket
         {
             while ( nops>0 && ops[nops-1].tok_type!=TOK_LFT )
@@ -3536,6 +4002,8 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
                 nops--;
             }
             if ( nops<=0 ) error("Could not parse: %s\n", str);
+            if ( nops>1 && is_aggregate(ops[nops-2].tok_type) && ops[nops-2].nargs && last_op==TOK_COMMA )
+                error("Could not parse the expression: %s\n", str);
             memset(&ops[nops-1],0,sizeof(token_t));
             nops--;
         }
@@ -3563,7 +4031,7 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
             }
             else if ( ret == -TOK_FUNC )
             {
-                // this is different from TOK_PERLSUB,TOK_BINOM in that the expression inside the
+                // this is different from TOK_PERLSUB,TOK_BINOM,TOK_FISHER in that the expression inside the
                 // brackets gets evaluated as normal expression
                 nops++;
                 hts_expand0(token_t, nops, mops, ops);
@@ -3587,7 +4055,7 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
                 else error("The function \"%s\" is not supported\n", tmp-len);
                 continue;
             }
-            else if ( ret < 0 )     // variable number of arguments: TOK_PERLSUB,TOK_BINOM
+            else if ( ret < 0 )     // variable number of arguments: TOK_PERLSUB,TOK_BINOM,TOK_FISHER
             {
                 ret = -ret;
 
@@ -3598,8 +4066,8 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
 
                 if ( ret == TOK_PERLSUB )
                 {
-                    while ( *beg && ((isalnum(*beg) && !ispunct(*beg)) || *beg=='_') ) beg++;
-                    if ( *beg!='(' ) error("Could not parse the expression: %s\n", str);
+                    while ( *beg && ((isalnum_c(*beg) && !ispunct_c(*beg)) || *beg=='_') ) beg++;
+                    if ( *beg!='(' ) error("[%s:%d] Could not parse the expression: %s\n", __FILE__,__LINE__,str);
 
                     // the subroutine name
                     kputc('"', &rmme);
@@ -3612,12 +4080,12 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
                 }
                 char *end = beg;
                 while ( *end && *end!=')' ) end++;
-                if ( !*end ) error("Could not parse the expression: %s\n", str);
+                if ( !*end ) error("[%s:%d] Could not parse the expression: %s\n", __FILE__,__LINE__,str);
 
                 // subroutine arguments
                 rmme.l = 0;
                 kputsn(beg+1, end-beg-1, &rmme);
-                char **rmme_list = hts_readlist(rmme.s, 0, &margs);
+                char **rmme_list = parse_tag_list(rmme.s, &margs);
                 for (i=0; i<margs; i++)
                 {
                     nargs++;
@@ -3658,7 +4126,7 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
         }
         else if ( !len )    // all tokes read or an error
         {
-            if ( *tmp && !isspace(*tmp) ) error("Could not parse the expression: [%s]\n", str);
+            if ( *tmp && !isspace_c(*tmp) ) error("Could not parse the expression: [%s]\n", str);
             break;     // all tokens read
         }
         else           // TOK_VAL: annotation name or value
@@ -3683,6 +4151,12 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
         nops--;
     }
 
+    if ( !nout )
+    {
+        if ( filter->exit_on_error )
+            error("[%s:%d %s] Error: could not parse the expression \"%s\"\n", __FILE__,__LINE__,__FUNCTION__,filter->str);
+        filter->status |= FILTER_ERR_OTHER;
+    }
     if ( filter->status != FILTER_OK )
     {
         if ( mops ) free(ops);
@@ -3697,7 +4171,7 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
     // In the special cases of TYPE and FILTER the BCF header IDs are yet unknown. Walk through the
     // list of operators and convert the strings (e.g. "PASS") to BCF ids. The string value token must be
     // just before or after the FILTER token and they must be followed with a comparison operator.
-    // At this point we also initialize regex expressions which, in RPN, must preceed the LIKE/NLIKE operator.
+    // At this point we also initialize regex expressions which, in RPN, must precede the LIKE/NLIKE operator.
     // Additionally, treat "." as missing value rather than a string in numeric equalities; that
     // @file is only used with ID; etc.
     // This code is fragile: improve me.
@@ -3735,7 +4209,9 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
                     if ( type==BCF_HT_INT ) set_missing = 1;
                     else if ( type==BCF_HT_REAL ) set_missing = 1;
                 }
+                else if ( !out[k].tag ) error("Error: could not parse the expression\n"); // e.g. =~
                 else if ( !strcmp("QUAL",out[k].tag) ) set_missing = 1;
+                else if ( out[k].setter==filters_set_ac || out[k].setter==filters_set_af ) set_missing = 1;
                 if ( set_missing ) { out[j].is_str = 0; out[j].is_missing = 1; bcf_double_set_missing(out[j].values[0]); }
             }
         }
@@ -3866,9 +4342,15 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
         }
     }
     filter->nsamples = filter->max_unpack&BCF_UN_FMT ? bcf_hdr_nsamples(filter->hdr) : 0;
+    if ( filter->nsamples )
+    {
+        filter->sample_mask = (uint8_t*) malloc(filter->nsamples);
+        if ( !filter->sample_mask ) error("Could not allocate %d bytes\n",filter->nsamples);
+    }
     for (i=0; i<nout; i++)
     {
-        if ( out[i].tok_type==TOK_MAX )      { out[i].func = func_max; out[i].tok_type = TOK_FUNC; }
+        if ( is_aggregate(out[i].tok_type) && out[i].nargs==2 ) { out[i].func = func_select_samples; }
+        else if ( out[i].tok_type==TOK_MAX ) { out[i].func = func_max; out[i].tok_type = TOK_FUNC; }
         else if ( out[i].tok_type==TOK_MIN ) { out[i].func = func_min; out[i].tok_type = TOK_FUNC; }
         else if ( out[i].tok_type==TOK_AVG ) { out[i].func = func_avg; out[i].tok_type = TOK_FUNC; }
         else if ( out[i].tok_type==TOK_MEDIAN ) { out[i].func = func_median; out[i].tok_type = TOK_FUNC; }
@@ -3880,7 +4362,9 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
         else if ( out[i].tok_type==TOK_LEN ) { out[i].func = func_strlen; out[i].tok_type = TOK_FUNC; }
         else if ( out[i].tok_type==TOK_PHRED ) { out[i].func = func_phred; out[i].tok_type = TOK_FUNC; }
         else if ( out[i].tok_type==TOK_BINOM ) { out[i].func = func_binom; out[i].tok_type = TOK_FUNC; }
+        else if ( out[i].tok_type==TOK_FISHER ) { out[i].func = func_fisher; out[i].tok_type = TOK_FUNC; }
         else if ( out[i].tok_type==TOK_PERLSUB ) { out[i].func = perl_exec; out[i].tok_type = TOK_FUNC; }
+        else if ( out[i].tok_type==TOK_sCOUNT ) { out[i].func = func_smpl_count; out[i].tok_type = TOK_FUNC; }
         else if ( out[i].tok_type==TOK_sMAX ) { out[i].func = func_smpl_max; out[i].tok_type = TOK_FUNC; }
         else if ( out[i].tok_type==TOK_sMIN ) { out[i].func = func_smpl_min; out[i].tok_type = TOK_FUNC; }
         else if ( out[i].tok_type==TOK_sAVG ) { out[i].func = func_smpl_avg; out[i].tok_type = TOK_FUNC; }
@@ -3940,12 +4424,16 @@ void filter_destroy(filter_t *filter)
     free(filter->used_tag);
     free(filter->cached_GT.buf);
     free(filter->cached_GT.mask);
+    free(filter->cached_site.AC);
+    free(filter->cached_site.AF);
+    free(filter->info_af);
     free(filter->filters);
     free(filter->flt_stack);
     free(filter->str);
     free(filter->tmpi);
     free(filter->tmpf);
     free(filter->tmps.s);
+    free(filter->sample_mask);
     free(filter);
 }
 
@@ -3983,6 +4471,11 @@ int filter_test_ext(filter_t *filter, bcf1_t *rec, const uint8_t **samples, cons
 int filter_test(filter_t *filter, bcf1_t *line, const uint8_t **samples)
 {
     if ( filter->status != FILTER_OK ) error("Error: the caller did not check the filter status\n");
+
+    // New record, empty cache
+    filter->cached_GT.line = NULL;
+    filter->cached_site.line = NULL;
+
     bcf_unpack(line, filter->max_unpack);
 
     int i, nstack = 0;
@@ -4128,24 +4621,27 @@ const double *filter_get_doubles(filter_t *filter, int *nval, int *nval1)
     {
         *nval  = tok->nvalues;
         *nval1 = tok->nval1;
+        return tok->values;
     }
-    else
-    {
-        if ( !tok->values ) error("fixme in filter_get_doubles(): %s\n", filter->str);
-        *nval  = 1;
-        *nval1 = 1;
-        tok->values[0] = filter->flt_stack[0]->pass_site;
-    }
-    return tok->values;
+    *nval = *nval1 = 0;
+    return NULL;
 }
 
 void filter_set_samples(filter_t *filter, const uint8_t *samples)
 {
+    filter->sample_mask_set = 0;
+    if ( !filter->nsamples ) return;
+
     int i,j;
     for (i=0; i<filter->nfilters; i++)
     {
         if ( !filter->filters[i].nsamples ) continue;
         for (j=0; j<filter->filters[i].nsamples; j++) filter->filters[i].usmpl[j] = samples[j];
+    }
+    for (i=0; i<filter->nsamples; i++)
+    {
+        filter->sample_mask[i] = samples[i];
+        if ( samples[i] ) filter->sample_mask_set++;
     }
 }
 

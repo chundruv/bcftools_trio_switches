@@ -1,6 +1,6 @@
 /* The MIT License
 
-   Copyright (c) 2023 Genome Research Ltd.
+   Copyright (c) 2023-2026 Genome Research Ltd.
 
    Author: Petr Danecek <pd3@sanger.ac.uk>
 
@@ -29,6 +29,7 @@
 #include <assert.h>
 #include <inttypes.h>
 #include <string.h>
+#include <strings.h>
 #include <htslib/hts.h>
 #include <htslib/khash.h>
 #include <htslib/khash_str2int.h>
@@ -86,11 +87,6 @@ typedef struct
     // mapping from transcript id to tscript, for quick CDS anchoring
     kh_int2tscript_t *id2tr;
 
-    // sequences
-    void *seq2int;  // str2int hash
-    char **seq;
-    int nseq, mseq;
-
     // ignored biotypes
     void *ignored_biotypes;
 
@@ -110,18 +106,26 @@ struct gff_t_
     // index iterator
     regidx_t *idx_cds, *idx_utr, *idx_exon, *idx_tscript;
 
-    // temporary structures, deleted after initializtion
+    // str2int hash with parsed sequence names
+    void *seq2int;
+
+    // temporary structures, deleted after initialization
     aux_t init;
+
+    // sequences
+    char **seq;
+    int nseq, mseq;
 
     // mapping between transcript id (eg. Zm00001d027245_T001) and a numeric idx
     id_tbl_t tscript_ids;
 
-    int strip_chr_names, verbosity;
+    int verbosity;
     int force;      // force run under various conditions. Currently only to skip out-of-phase transcripts
+    int link_exons; // if not set, do not link CDS and exons
 
     struct {
         int unknown_chr,unknown_tscript_biotype,unknown_strand,unknown_phase,duplicate_id;
-        int unknown_cds_phase,incomplete_cds,wrong_phase,overlapping_cds;
+        int unknown_cds_phase,incomplete_cds,wrong_phase,overlapping_cds,ftr_out_of_bounds;
     } warned;
 };
 
@@ -157,15 +161,15 @@ int gff_set(gff_t *gff, gff_opt_t key, ...)
             va_end(args);
             return 0;
 
-        case strip_chr_names:
-            va_start(args, key);
-            gff->strip_chr_names = va_arg(args,int);
-            va_end(args);
-            return 0;
-
         case verbosity:
             va_start(args, key);
             gff->verbosity = va_arg(args,int);
+            va_end(args);
+            return 0;
+
+        case link_exons:
+            va_start(args, key);
+            gff->link_exons = va_arg(args,int);
             va_end(args);
             return 0;
 
@@ -211,18 +215,17 @@ const char *gf_type2gff_string(int type)
 */
 static inline int feature_set_seq(gff_t *gff, char *chr_beg, char *chr_end)
 {
-    aux_t *aux = &gff->init;
     char tmp = chr_end[1];
     chr_end[1] = 0;
     int iseq;
-    if ( khash_str2int_get(aux->seq2int, chr_beg, &iseq)!=0 )
+    if ( khash_str2int_get(gff->seq2int, chr_beg, &iseq)!=0 )
     {
         char *new_chr = strdup(chr_beg);
-        hts_expand(char*, aux->nseq+1, aux->mseq, aux->seq);
-        aux->seq[aux->nseq] = new_chr;
-        iseq = khash_str2int_inc(aux->seq2int, aux->seq[aux->nseq]);
-        aux->nseq++;
-        assert( aux->nseq < 1<<29 );  // see gf_gene_t.iseq and ftr_t.iseq
+        hts_expand(char*, gff->nseq+1, gff->mseq, gff->seq);
+        gff->seq[gff->nseq] = new_chr;
+        iseq = khash_str2int_inc(gff->seq2int, gff->seq[gff->nseq]);
+        gff->nseq++;
+        assert( gff->nseq < 1<<29 );  // see gf_gene_t.iseq and ftr_t.iseq
     }
     chr_end[1] = tmp;
     return iseq;
@@ -238,7 +241,6 @@ static inline void gff_parse_chr(gff_t *gff, const char *line, char **chr_beg, c
     char *se = (char*) line;
     while ( *se && *se!='\t' ) se++;
     if ( !*se ) error("[%s:%d %s] Could not parse the line: %s\n",__FILE__,__LINE__,__FUNCTION__,line);
-    if ( gff->strip_chr_names && !strncasecmp("chr",line,3) ) line += 3;
     *chr_beg = (char*) line;
     *chr_end = se-1;
 }
@@ -317,12 +319,12 @@ static inline int gff_parse_biotype(char *line)
         case 'M':
             if ( !strncmp(line,"Mt_tRNA_pseudogene",18) ) return GF_MT_tRNA_PSEUDOGENE;
             else if ( !strncasecmp(line,"Mt_tRNA",7) ) return GF_MT_tRNA;
-            else if ( !strncasecmp(line,"Mt_rRNA",7) ) return GF_MT_tRNA;
+            else if ( !strncasecmp(line,"Mt_rRNA",7) ) return GF_MT_rRNA;
             else if ( !strncasecmp(line,"MRNA",4) ) return GF_PROTEIN_CODING;
             break;
         case 'l':
             if ( !strncmp(line,"lincRNA",7) ) return GF_lincRNA;
-            if ( !strncmp(line,"lncRNA",7) ) return GF_lncRNA;
+            if ( !strncmp(line,"lncRNA",6) ) return GF_lncRNA;
             break;
         case 'm':
             if ( !strncmp(line,"macro_lncRNA",12) ) return GF_macro_lncRNA;
@@ -521,8 +523,8 @@ static void gff_parse_gene(gff_t *gff, const char *line, ftr_t *ftr)
         gene->name = strdup(aux->gene_ids.str[gene_id]); // Name=<GeneName> field is not present, use the gene ID instead
 }
 
-// Returns 0 for exons,CDS,UTRs to indiciate these need to be pruned later and regidx built on them,
-// or -1 to indiciate the structure needs not be saved (either because of an error or because saved
+// Returns 0 for exons,CDS,UTRs to indicate these need to be pruned later and regidx built on them,
+// or -1 to indicate the structure needs not be saved (either because of an error or because saved
 // as transcript or gene.)
 static int gff_parse_line(gff_t *gff, char *line, ftr_t *ftr)
 {
@@ -632,9 +634,9 @@ static int cmp_cds_ptr(const void *a, const void *b)
     return 0;
 }
 
-static inline void chr_beg_end(aux_t *aux, int iseq, char **chr_beg, char **chr_end)
+static inline void chr_beg_end(gff_t *gff, int iseq, char **chr_beg, char **chr_end)
 {
-    *chr_beg = *chr_end = aux->seq[iseq];
+    *chr_beg = *chr_end = gff->seq[iseq];
     while ( (*chr_end)[1] ) (*chr_end)++;
 }
 static gf_tscript_t *tscript_init(aux_t *aux, uint32_t trid)
@@ -655,6 +657,7 @@ static void register_cds(gff_t *gff, ftr_t *ftr)
 
     gf_cds_t *cds = (gf_cds_t*) malloc(sizeof(gf_cds_t));
     cds->tr    = tr;
+    cds->exon  = NULL;
     cds->beg   = ftr->beg;
     cds->len   = ftr->end - ftr->beg + 1;
     cds->icds  = 0;     // to keep valgrind on mac happy
@@ -673,25 +676,72 @@ static void register_utr(gff_t *gff, ftr_t *ftr)
     utr->tr    = tscript_init(aux, ftr->trid);
 
     char *chr_beg, *chr_end;
-    chr_beg_end(&gff->init, utr->tr->gene->iseq, &chr_beg, &chr_end);
+    chr_beg_end(gff, utr->tr->gene->iseq, &chr_beg, &chr_end);
     regidx_push(gff->idx_utr, chr_beg,chr_end, utr->beg,utr->end, &utr);
 }
 static void register_exon(gff_t *gff, ftr_t *ftr)
 {
     aux_t *aux = &gff->init;
     gf_exon_t *exon = (gf_exon_t*) malloc(sizeof(gf_exon_t));
+    exon->iexon = 0;
     exon->beg = ftr->beg;
     exon->end = ftr->end;
     exon->tr  = tscript_init(aux, ftr->trid);
 
     char *chr_beg, *chr_end;
-    chr_beg_end(&gff->init, exon->tr->gene->iseq, &chr_beg, &chr_end);
+    chr_beg_end(gff, exon->tr->gene->iseq, &chr_beg, &chr_end);
     regidx_push(gff->idx_exon, chr_beg,chr_end, exon->beg - N_SPLICE_REGION_INTRON, exon->end + N_SPLICE_REGION_INTRON, &exon);
 }
 
+static int cmp_exon_ptr(const void *a_ptr, const void *b_ptr)
+{
+    const gf_exon_t *a = *((const gf_exon_t **)a_ptr);
+    const gf_exon_t *b = *((const gf_exon_t **)b_ptr);
+    if ( a->tr->id < b->tr->id ) return -1;
+    if ( a->tr->id > b->tr->id ) return 1;
+    int lt = a->tr->strand==STRAND_REV ? 1 : -1;
+    int gt = a->tr->strand==STRAND_REV ? -1 : 1;
+    if ( a->beg < b->beg ) return lt;
+    if ( a->beg > b->beg ) return gt;
+    if ( a->end < b->end ) return lt;
+    if ( a->end > b->end ) return gt;
+    return 0;
+}
+static void tscript_init_exons(gff_t *gff)
+{
+    if ( !gff->link_exons ) return;
+
+    int nexon = regidx_nregs(gff->idx_exon);
+    if ( !nexon ) return;
+
+    gf_exon_t **exons = malloc(nexon * sizeof(*exons));
+    regitr_t *itr = regitr_init(gff->idx_exon);
+    int i = 0;
+    while ( regitr_loop(itr) ) exons[i++] = regitr_payload(itr, gf_exon_t*);
+    regitr_destroy(itr);
+    assert(i == nexon);
+
+    qsort(exons, nexon, sizeof(*exons), cmp_exon_ptr);
+
+    gf_tscript_t *tr = NULL;
+    uint32_t iexon = 0;
+    for (i=0; i<nexon; i++)
+    {
+        gf_exon_t *exon = exons[i];
+        if ( exon->tr != tr )
+        {
+            tr = exon->tr;
+            iexon = 0;
+        }
+        exon->iexon = iexon++;
+        tr->nexons = iexon;
+    }
+    free(exons);
+}
 static void tscript_init_cds(gff_t *gff)
 {
     aux_t *aux = &gff->init;
+    regitr_t *itr_exon = regitr_init(gff->idx_exon);
 
     // Sort CDS in all transcripts, set offsets, check their phase, length, create index (idx_cds)
     khint_t k;
@@ -702,7 +752,7 @@ static void tscript_init_cds(gff_t *gff)
 
         // position-to-tscript lookup
         char *chr_beg, *chr_end;
-        chr_beg_end(aux, tr->gene->iseq, &chr_beg, &chr_end);
+        chr_beg_end(gff, tr->gene->iseq, &chr_beg, &chr_end);
         regidx_push(gff->idx_tscript, chr_beg, chr_end, tr->beg, tr->end, &tr);
 
         if ( !tr->ncds ) continue;      // transcript with no CDS
@@ -893,7 +943,28 @@ static void tscript_init_cds(gff_t *gff)
             len += tr->cds[i]->len;
             regidx_push(gff->idx_cds, chr_beg,chr_end, tr->cds[i]->beg,tr->cds[i]->beg+tr->cds[i]->len-1, &tr->cds[i]);
         }
+
+        // connect CDS segments with exons
+        if ( gff->link_exons )
+        {
+            char *chr = gff->seq[tr->gene->iseq];
+            for (i=0; i<tr->ncds; i++)
+            {
+                uint32_t beg = tr->cds[i]->beg;
+                uint32_t end = tr->cds[i]->beg + tr->cds[i]->len - 1;
+                if ( !regidx_overlap(gff->idx_exon,chr,beg,end,itr_exon) ) continue;
+                while ( regitr_overlap(itr_exon) )
+                {
+                    gf_exon_t *exon = regitr_payload(itr_exon, gf_exon_t*);
+                    if ( tr!=exon->tr ) continue;
+                    if ( exon->end < beg || exon->beg > end ) continue;
+                    assert( !tr->cds[i]->exon );
+                    tr->cds[i]->exon = exon;
+                }
+            }
+        }
     }
+    regitr_destroy(itr_exon);
 }
 
 static void regidx_free_gf(void *payload) { free(*((gf_cds_t**)payload)); }
@@ -913,7 +984,7 @@ static int gff_dump(gff_t *gff, const char *fname)
         gf_gene_t *gene = (gf_gene_t*) kh_val(gff->init.gid2gene, k);
         char *gene_id = gff->init.gene_ids.str[gene->id];
         str.l = 0;
-        ksprintf(&str,"%s\t.\tgene\t%"PRIu32"\t%"PRIu32"\t.\t%c\t.\tID=%s;Name=%s;used=%d\n",gff->init.seq[gene->iseq],gene->beg+1,gene->end+1,gene->strand==STRAND_FWD?'+':(gene->strand==STRAND_REV?'-':'.'),gene_id,gene->name,gene->used);
+        ksprintf(&str,"%s\t.\tgene\t%"PRIu32"\t%"PRIu32"\t.\t%c\t.\tID=%s;Name=%s;used=%d\n",gff->seq[gene->iseq],gene->beg+1,gene->end+1,gene->strand==STRAND_FWD?'+':(gene->strand==STRAND_REV?'-':'.'),gene_id,gene->name,gene->used);
         if ( bgzf_write(out, str.s, str.l) != str.l ) error("Error writing %s: %s\n", fname, strerror(errno));
     }
 
@@ -924,7 +995,7 @@ static int gff_dump(gff_t *gff, const char *fname)
         char *gene_id =  gff->init.gene_ids.str[tr->gene->id];
         const char *type = tr->type==GF_PROTEIN_CODING ? "mRNA" : gf_type2gff_string(tr->type);
         str.l = 0;
-        ksprintf(&str,"%s\t.\t%s\t%"PRIu32"\t%"PRIu32"\t.\t%c\t.\tID=%s;Parent=%s;biotype=%s;used=%d\n",itr->seq,type,itr->beg+1,itr->end+1,tr->strand==STRAND_FWD?'+':(tr->strand==STRAND_REV?'-':'.'),gff->tscript_ids.str[tr->id],gene_id,gf_type2gff_string(tr->type),tr->used);
+        ksprintf(&str,"%s\t.\t%s\t%"PRIu32"\t%"PRIu32"\t.\t%c\t.\tID=%s;Parent=%s;biotype=%s;nexons=%u;ncds=%u\n",itr->seq,type,itr->beg+1,itr->end+1,tr->strand==STRAND_FWD?'+':(tr->strand==STRAND_REV?'-':'.'),gff->tscript_ids.str[tr->id],gene_id,gf_type2gff_string(tr->type),tr->nexons,tr->ncds);
         if ( bgzf_write(out, str.s, str.l) != str.l ) error("Error writing %s: %s\n", fname, strerror(errno));
     }
     regitr_destroy(itr);
@@ -973,7 +1044,7 @@ int gff_parse(gff_t *gff)
     if ( gff->verbosity > 0 ) fprintf(stderr,"Parsing %s ...\n", gff->fname);
 
     aux_t *aux = &gff->init;
-    aux->seq2int   = khash_str2int_init();   // chrom's numeric id
+    gff->seq2int   = khash_str2int_init();   // chrom's numeric id
     aux->gid2gene  = kh_init(int2gene);      // gene id to gf_gene_t, for idx_gene
     aux->id2tr     = kh_init(int2tscript);   // transcript id to tscript_t
     gff->idx_tscript = regidx_init(NULL, NULL, regidx_free_tscript, sizeof(gf_tscript_t*), NULL);
@@ -1009,8 +1080,16 @@ int gff_parse(gff_t *gff)
         khint_t k = kh_get(int2tscript, aux->id2tr, (int)ftr->trid);
         if ( k==kh_end(aux->id2tr) ) continue;       // no corresponding transcript registered, must be an unsupported biotype
 
+        // check whether the feature respects transcript's beg,end coordinates
         gf_tscript_t *tr = kh_val(aux->id2tr,k);
-        tr->used = 1;
+        if ( ftr->beg < tr->beg || ftr->end > tr->end )
+        {
+            if ( !gff->warned.ftr_out_of_bounds || gff->verbosity > 1 )
+                fprintf(stderr,"Warning: The GFF contains features outside the transcript boundaries .. %s\n",gff_id2string(gff,transcript,tr->id));
+            gff->warned.ftr_out_of_bounds++;
+            if ( ftr->beg < tr->beg ) tr->beg = ftr->beg;
+            if ( ftr->end > tr->end ) tr->end = ftr->end;
+        }
         tr->gene->used = 1;
 
         // populate regidx by category:
@@ -1021,8 +1100,9 @@ int gff_parse(gff_t *gff)
         else if ( ftr->type==GF_UTR5 ) register_utr(gff, ftr);
         else if ( ftr->type==GF_UTR3 ) register_utr(gff, ftr);
         else
-            error("something: %s\t%"PRIu32"\t%"PRIu32"\t%s\t%s\n", aux->seq[ftr->iseq],ftr->beg+1,ftr->end+1,gff->tscript_ids.str[ftr->trid],gf_type2gff_string(ftr->type));
+            error("something: %s\t%"PRIu32"\t%"PRIu32"\t%s\t%s\n", gff->seq[ftr->iseq],ftr->beg+1,ftr->end+1,gff->tscript_ids.str[ftr->trid],gf_type2gff_string(ftr->type));
     }
+    tscript_init_exons(gff);
     tscript_init_cds(gff);
 
     if ( gff->verbosity > 0 )
@@ -1073,9 +1153,7 @@ int gff_parse(gff_t *gff)
               "       or misc/gff2gff.py script can fix the problem (both do different things). See also the man page for the description\n"
               "       of the expected format http://samtools.github.io/bcftools/bcftools-man.html#csq\n");
 
-    free(aux->seq);
     free(aux->ftr);
-    khash_str2int_destroy_free(aux->seq2int);
     // keeping only to destroy the genes at the end: kh_destroy(int2gene,aux->gid2gene);
     kh_destroy(int2tscript,aux->id2tr);
     gff_id_destroy(&aux->gene_ids);
@@ -1087,6 +1165,7 @@ gff_t *gff_init(const char *fname)
 {
     gff_t *gff = calloc(sizeof(gff_t),1);
     gff->fname = fname;
+    gff->link_exons = 1;
     return gff;
 }
 void gff_destroy(gff_t *gff)
@@ -1109,7 +1188,20 @@ void gff_destroy(gff_t *gff)
     regidx_destroy(gff->idx_exon);
     regidx_destroy(gff->idx_tscript);
 
+    khash_str2int_destroy_free(gff->seq2int);
     gff_id_destroy(&gff->tscript_ids);
+    free(gff->seq);
     free(gff);
 }
-
+int gff_has_seq(gff_t *gff, const char *seq)
+{
+    return khash_str2int_has_key(gff->seq2int, seq);
+}
+int gff_nseq(gff_t *gff)
+{
+    return gff->nseq;
+}
+const char *gff_iseq(gff_t *gff, int i)
+{
+    return i>=0 && i<gff->nseq ? gff->seq[i] : NULL;
+}

@@ -2,12 +2,12 @@
 .\"     Title: bcftools
 .\"    Author: [see the "AUTHOR(S)" section]
 .\" Generator: Asciidoctor 2.0.16.dev
-.\"      Date: 2024-04-15
+.\"      Date: 2026-10-27
 .\"    Manual: \ \&
 .\"    Source: \ \&
 .\"  Language: English
 .\"
-.TH "BCFTOOLS" "1" "2024-04-15" "\ \&" "\ \&"
+.TH "BCFTOOLS" "1" "2026-10-27" "\ \&" "\ \&"
 .ie \n(.g .ds Aq \(aq
 .el       .ds Aq '
 .ss \n[.ss] 0
@@ -51,7 +51,7 @@ standard input (stdin) and outputs to the standard output (stdout). Several
 commands can thus be  combined  with  Unix pipes.
 .SS "VERSION"
 .sp
-This manual page was last updated \fB2024\-04\-15\fP and refers to bcftools git version \fB1.20\fP.
+This manual page was last updated \fB2026\-10\-27\fP and refers to bcftools git version \fB1.25\fP.
 .SS "BCF1"
 .sp
 The obsolete BCF1 format output by versions of samtools <= 0.1.19 is \fBnot\fP
@@ -347,7 +347,7 @@ Some helper scripts are bundled with the bcftools code.
 .  sp -1
 .  IP \(bu 2.3
 .\}
-\fBgff2gff\fP  .. converts a GFF file to the format required by \fBcsq\fP
+\fBgff2gff\fP  .. converts a GFF file to the format required by \fBbcftools csq\fP
 .RE
 .sp
 .RS 4
@@ -358,7 +358,18 @@ Some helper scripts are bundled with the bcftools code.
 .  sp -1
 .  IP \(bu 2.3
 .\}
-\fBplot\-vcfstats\fP  .. plots the output of \fBstats\fP
+\fBplot\-vcfstats\fP  .. plots the output of \fBbcftools stats\fP
+.RE
+.sp
+.RS 4
+.ie n \{\
+\h'-04'\(bu\h'+03'\c
+.\}
+.el \{\
+.  sp -1
+.  IP \(bu 2.3
+.\}
+\fBroh\-viz\fP .. creates HTML/JavaScript visualization of \fBbcftools roh\fP
 .RE
 .SH "COMMANDS AND OPTIONS"
 .SS "Common Options"
@@ -422,7 +433,6 @@ abbreviation of "\fB\-c\fP \fIindels\fP\~ \fB\-c\fP \fIsnps\fP"
 \fIid\fP
 .RS 4
 only records with identical ID column are compatible.
-Supported by \fBbcftools merge\fP only.
 .RE
 .RE
 .sp
@@ -612,6 +622,12 @@ Use multithreading with \fIINT\fP worker threads. The option is currently used o
 output stream, only when \fI\-\-output\-type\fP is \fIb\fP or \fIz\fP. Default: 0.
 .RE
 .sp
+\fB\-v, \-\-verbosity\fP \fIINT\fP
+.RS 4
+Verbosity level. Values bigger than 3 are passed to the underlying HTSlib library so that network issues
+and other problems occurring at the library level can be investigated.
+.RE
+.sp
 \fB\-W\fP[\fIFMT\fP]\fB, \-W\fP[=\fIFMT\fP]\fB, \-\-write\-index\fP[=\fIFMT\fP]
 .RS 4
 Automatically index the output files. \fIFMT\fP is optional and can be
@@ -674,16 +690,21 @@ See also \fB\-c, \-\-columns\fP and \fB\-h, \-\-header\-lines\fP.
 \fB\-c, \-\-columns\fP \fIlist\fP
 .RS 4
 Comma\-separated list of columns or tags to carry over from the annotation file
-(see also \fB\-a, \-\-annotations\fP). If the annotation file is not a VCF/BCF,
+(see also \fB\-a, \-\-annotations\fP).
+\~
+.br
+\~
+.br
+\fBIf the annotation file is not a VCF/BCF\fP,
 \fIlist\fP describes the columns of the annotation file and must include CHROM,
-POS (or, alternatively, FROM and TO), and optionally REF and ALT. Unused
+POS (or, alternatively, FROM,TO or BEG,END), and optionally REF and ALT. Unused
 columns which should be ignored can be indicated by "\-".
 \~
 .br
 \~
 .br
-If the annotation file is a VCF/BCF, only the edited columns/tags must be present and their
-order does not matter. The columns ID, QUAL, FILTER, INFO and FORMAT
+\fBIf the annotation file is a VCF/BCF\fP, only the edited columns/tags must be present
+(i.e. leave out CHROM, POS, REF, ALT) and their order does not matter. The columns ID, QUAL, FILTER, INFO and FORMAT
 can be edited, where INFO tags can be written both as "INFO/TAG" or simply "TAG",
 and FORMAT tags can be written as "FORMAT/TAG" or "FMT/TAG".
 The imported VCF annotations can be renamed as "DST_TAG:=SRC_TAG" or "FMT/DST_TAG:=FMT/SRC_TAG".
@@ -706,8 +727,14 @@ exist in the target file; existing tags will not be overwritten.
 To append to existing values (rather than replacing or leaving untouched), use "=TAG"
 (instead of "TAG" or "+TAG").
 To replace only existing values without modifying missing annotations, use "\-TAG".
+As a special case of this, if position needs to be replaced, mark the column with the new coordinate as "\-POS".
+(Note that in previous releases this used to be "~POS", now deprecated.)
+\~
+.br
+\~
+.br
 To match the record also by ID or INFO/END, in addition to REF and ALT, use "~ID" or "~INFO/END".
-If position needs to be replaced, mark the column with the new position as "~POS".
+Note that this works only for ID and POS, for other fields see the description of \fB\-i\fP below.
 \~
 .br
 \~
@@ -719,7 +746,38 @@ defined via \fB\-h, \-\-header\-lines\fP.
 \~
 .br
 See also the \fB\-l, \-\-merge\-logic\fP option.
+\~
+.br
+\~
+.br
+\fBSummary of \f(CR\-c, \-\-columns\fP:\fP
 .RE
+.sp
+.if n .RS 4
+.nf
+.fam C
+    CHROM,POS,TAG       .. match by chromosome and position, transfer annotation from TAG
+    CHROM,POS,\-,TAG     .. same as above, but ignore the third column of the annotation file
+    CHROM,BEG,END,TAG   .. match by region (BEG,END are synonymous to FROM,TO)
+    CHROM,POS,REF,ALT   .. match by CHROM, POS, REF and ALT
+
+    DST_TAG:=SRC_TAG    .. transfer the SRC_TAG using the new name DST_TAG
+    INFO                .. transfer all INFO annotations
+    ^INFO/TAG           .. transfer all INFO annotations except "TAG"
+
+    TAG       .. add or overwrite existing target value if source is not "." and skip otherwise
+    +TAG      .. add or overwrite existing target value only if it is "."
+    .TAG      .. add or overwrite existing target value even if source is "."
+    .+TAG     .. add new but never overwrite existing tag, regardless of its value; can transfer "." if target does not exist
+    \-TAG      .. overwrite existing value, never add new if target does not exist
+    =TAG      .. do not overwrite but append value to existing tags
+
+    ~FIELD    .. use this column to match lines with \-i/\-e expression (see the description of \-i below)
+    ~ID       .. in addition to CHROM,POS,REF,ALT match by also ID
+    ~INFO/END .. in addition to CHROM,POS,REF,ALT match by also INFO/END
+.fam
+.fi
+.if n .RE
 .sp
 \fB\-C, \-\-columns\-file\fP \fIfile\fP
 .RS 4
@@ -733,7 +791,7 @@ This is useful when many annotations are added at once.
 \fB\-e, \-\-exclude\fP \fIEXPRESSION\fP
 .RS 4
 exclude sites for which \fIEXPRESSION\fP is true. For valid expressions see
-\fBEXPRESSIONS\fP.
+\fBEXPRESSIONS\fP and the extension described in \fB\-i, \-\-include\fP below.
 .RE
 .sp
 \fB\-\-force\fP
@@ -777,7 +835,27 @@ one can use
 .RS 4
 include only sites for which \fIEXPRESSION\fP is true. For valid expressions see
 \fBEXPRESSIONS\fP.
+\~
+.br
+\~
+.br
+Additionally, the command \fBbcftools annotate\fP supports expressions updated from the annotation
+file dynamically for each record:
 .RE
+.sp
+.if n .RS 4
+.nf
+.fam C
+    # The field \*(AqSTR\*(Aq from the \-a file is required to match INFO/TAG in VCF. In the first example
+    # the alleles REF,ALT must match, in the second example they are ignored. The option \-k is required
+    # to output also records that are not annotated. The third example shows the same concept with
+    # a numerical expression.
+    bcftools annotate \-a annots.tsv.gz \-c CHROM,POS,REF,ALT,SCORE,~STR \-i\*(AqTAG={STR}\*(Aq \-k input.vcf
+    bcftools annotate \-a annots.tsv.gz \-c CHROM,POS,\-,\-,SCORE,~STR     \-i\*(AqTAG={STR}\*(Aq \-k input.vcf
+    bcftools annotate \-a annots.tsv.gz \-c CHROM,POS,\-,\-,SCORE,~INT     \-i\*(AqTAG>{INT}\*(Aq \-k input.vcf
+.fam
+.fi
+.if n .RE
 .sp
 \fB\-k, \-\-keep\-sites\fP
 .RS 4
@@ -829,7 +907,7 @@ see \fBCommon Options\fP
 see \fBCommon Options\fP
 .RE
 .sp
-\fB\-\-pair\-logic\fP \fIsnps\fP|\fIindels\fP|\fIboth\fP|\fIall\fP|\fIsome\fP|\fIexact\fP
+\fB\-\-pair\-logic\fP \fIsnps\fP|\fIindels\fP|\fIboth\fP|\fIall\fP|\fIsome\fP|\fIexact\fP|\fIid\fP
 .RS 4
 Controls how to match records from the annotation file to the target VCF.
 Effective only when \fB\-a\fP is a VCF or BCF. The option replaces the former
@@ -901,6 +979,11 @@ be used to remove all INFO tags and "FORMAT" to remove all FORMAT tags
 except GT. To remove all INFO tags except "FOO" and "BAR", use
 "^INFO/FOO,INFO/BAR" (and similarly for FORMAT and FILTER).
 "INFO" can be abbreviated to "INF" and "FORMAT" to "FMT".
+.RE
+.sp
+\fB\-v, \-\-verbosity\fP \fIINT\fP
+.RS 4
+see \fBCommon Options\fP
 .RE
 .sp
 \fB\-W\fP[\fIFMT\fP]\fB, \-W\fP[=\fIFMT\fP]\fB, \-\-write\-index\fP[=\fIFMT\fP]
@@ -1109,11 +1192,15 @@ in low coverage data this inflates the rate of false positives.) The \fB\-G\fP o
 per\-sample FORMAT/QS or FORMAT/AD tag generated with \fBbcftools mpileup \-a QS\fP (or \fB\-a AD\fP).
 .RE
 .sp
-\fB\-g, \-\-gvcf\fP \fIINT\fP
+\fB\-g, \-\-gvcf\fP \fIINT\fP[,...]
 .RS 4
-output also gVCF blocks of homozygous REF calls. The parameter \fIINT\fP is the
-minimum per\-sample depth required to include a site in the non\-variant
-block.
+output gVCF blocks of homozygous REF calls, with depth (DP) ranges
+specified by the list of integers. For example, passing \fI5,15\fP will
+group sites into two types of gVCF blocks, the first with minimum
+per\-sample DP from the interval [5,15) and the latter with minimum
+depth 15 or more. In this example, sites with minimum per\-sample
+depth less than 5 will be printed as separate records, outside of
+gVCF blocks.
 .RE
 .sp
 \fB\-i, \-\-insert\-missed\fP \fIINT\fP
@@ -1264,6 +1351,11 @@ see \fBCommon Options\fP
 .RE
 .sp
 \fB\-\-targets\-overlap\fP \fI0\fP|\fI1\fP|\fI2\fP
+.RS 4
+see \fBCommon Options\fP
+.RE
+.sp
+\fB\-v, \-\-verbosity\fP \fIINT\fP
 .RS 4
 see \fBCommon Options\fP
 .RE
@@ -1441,6 +1533,11 @@ see \fBCommon Options\fP
 see \fBCommon Options\fP
 .RE
 .sp
+\fB\-v, \-\-verbosity\fP \fIINT\fP
+.RS 4
+see \fBCommon Options\fP
+.RE
+.sp
 \fB\-W\fP[\fIFMT\fP]\fB, \-W\fP[=\fIFMT\fP]\fB, \-\-write\-index\fP[=\fIFMT\fP]
 .RS 4
 Automatically index the output file.  \fIFMT\fP is optional and can be
@@ -1588,6 +1685,11 @@ apply variants of the listed samples. See also the option \fB\-I, \-\-iupac\-cod
 apply variants of the samples listed in the file. See also the option \fB\-I, \-\-iupac\-codes\fP
 .RE
 .sp
+\fB\-v, \-\-verbosity\fP \fIINT\fP
+.RS 4
+see \fBCommon Options\fP
+.RE
+.sp
 \fBExamples:\fP
 .sp
 .if n .RS 4
@@ -1702,7 +1804,7 @@ see \fBCommon Options\fP
 Automatically index the output file.  \fIFMT\fP is optional and can be
 one of "tbi" or "csi" depending on output file format.
 .RE
-.SS "VCF output options:"
+.SS "General options:"
 .sp
 \fB\-\-no\-version\fP
 .RS 4
@@ -1720,6 +1822,11 @@ see \fBCommon Options\fP
 .RE
 .sp
 \fB\-\-threads\fP \fIINT\fP
+.RS 4
+see \fBCommon Options\fP
+.RE
+.sp
+\fB\-v, \-\-verbosity\fP \fIINT\fP
 .RS 4
 see \fBCommon Options\fP
 .RE
@@ -2044,9 +2151,29 @@ variant in the analysis.
 Symbolic alleles are not supported. They will remain unannotated in the
 output VCF and are ignored for the prediction analysis.
 .sp
-\fB\-c, \-\-custom\-tag\fP \fISTRING\fP
+\fB\-\-allow\fP \fILIST\fP
 .RS 4
-use this custom tag to store consequences rather than the default BCSQ tag
+Run even if these sanity checks fail (case insensitive)
+.sp
+\fImif\fP, \fImissing\-in\-FASTA\fP
+.RS 4
+skip records w/o fasta reference
+.RE
+.sp
+\fImig\fP, \fImissing\-in\-GFF\fP
+.RS 4
+skip contigs w/o GFF annotations
+.RE
+.sp
+\fIcds\-oop\fP, \fICDS\-out\-of\-phase\fP
+.RS 4
+skip transcripts with phase errors
+.RE
+.sp
+\fIref\-mm\fP, \fIref\-mismatch\fP
+.RS 4
+skip records with REF mismatch in VCF and FASTA
+.RE
 .RE
 .sp
 \fB\-B, \-\-trim\-protein\-seq\fP \fIINT\fP
@@ -2055,6 +2182,16 @@ abbreviate protein\-changing predictions to maximum of INT aminoacids.
 For example, instead of writing the whole modified protein sequence with potentially hundreds of
 aminoacids, with \fB\-B 1\fP only an abbreviated version such as \fI25E..329>25G..94\fP will be
 written.
+.RE
+.sp
+\fB\-C, \-\-genetic\-code\fP \fIINT\fP|\fIl\fP
+.RS 4
+specify the genetic code table to use, \fIl\fP to print a list of supported tables
+.RE
+.sp
+\fB\-c, \-\-custom\-tag\fP \fISTRING\fP
+.RS 4
+use this custom tag to store consequences rather than the default BCSQ tag
 .RE
 .sp
 \fB\-\-dump\-gff\fP \fIFILE\fP
@@ -2067,6 +2204,32 @@ shows how is the input GFF viewed by the program.
 .RS 4
 exclude sites for which \fIEXPRESSION\fP is true. For valid expressions see
 \fBEXPRESSIONS\fP.
+.RE
+.sp
+\fB\-F, \-\-format\fP \fILIST\fP
+.RS 4
+Additional fields to output apart from consequence, gene, transcript, biotype, strand, amino_acid_change, and dna_change.
+All coordinates are 1\-based.
+.sp
+\fIcds_position\fP
+.RS 4
+position in the coding sequence and CDS length
+.RE
+.sp
+\fIexon\fP
+.RS 4
+exon number and the number of exons in the transcript
+.RE
+.sp
+\fIexon_position\fP
+.RS 4
+position within the exon and exon length
+.RE
+.sp
+\fIall\fP
+.RS 4
+all of the above
+.RE
 .RE
 .sp
 \fB\-f, \-\-fasta\-ref\fP \fIFILE\fP
@@ -2083,7 +2246,7 @@ transcripts in malformatted GFFs with incorrect phase
 \fB\-g, \-\-gff\-annot\fP \fIFILE\fP
 .RS 4
 GFF3 annotation file (required), such as \c
-.URL "ftp://ftp.ensembl.org/pub/current_gff3/homo_sapiens" "" "."
+.URL "http://ftp.ensembl.org/pub/current_gff3/homo_sapiens/" "" "."
 The script \fBgff2gff\fP can help with conversion from non\-standard GFF formats.
 An example of a minimal working GFF file:
 .RE
@@ -2246,11 +2409,18 @@ see \fBCommon Options\fP
 see \fBCommon Options\fP
 .RE
 .sp
-\fB\-\-unify\-chr\-names\fP \fI0\fP|\fI1\fP
+\fB\-\-unify\-chr\-names\fP \fI0\fP|\fILIST\fP
 .RS 4
-Automatically detect and unify chromosome naming conventions in the GFF, fasta
-and VCF, such as "chrX" vs "X". The chromosome names in the output VCF will match
-that of the input VCF. The default is to attempt the automatic translation.
+unify chromosome naming by stripping a prefix in VCF, GFF, fasta, respectively.
+For example, if the LIST is "chr,Chromosome,\-", the program will trim the "chr" prefix
+in the VCF, "Chromosome" in the GFF, and the fasta will be left unchanged.
+The chromosome names in the output VCF will match that of the input VCF. The default is
+not to modify the sequence names.
+.RE
+.sp
+\fB\-v, \-\-verbosity\fP \fIINT\fP
+.RS 4
+see \fBCommon Options\fP
 .RE
 .sp
 \fB\-W\fP[\fIFMT\fP]\fB, \-W\fP[=\fIFMT\fP]\fB, \-\-write\-index\fP[=\fIFMT\fP]
@@ -2283,19 +2453,22 @@ one of "tbi" or "csi" depending on output file format.
 .if n .RS 4
 .nf
 .fam C
-    # Two separate VCF records at positions 2:122106101 and 2:122106102
+    # Two separate VCF records at positions chr2:121348525 and chr2:121348526
     # change the same codon. This UV\-induced C>T dinucleotide mutation
-    # has been annotated fully at the position 2:122106101 with
+    # has been annotated fully at the position chr2:121348526 with
     #   \- consequence type
     #   \- gene name
     #   \- ensembl transcript ID
     #   \- coding strand (+ fwd, \- rev)
     #   \- amino acid position (in the coding strand orientation)
     #   \- list of corresponding VCF variants
+    #   \- position in the coding sequence and CDS length (printed with \-F)
+    #   \- exon index and the number of exons (printed with \-F)
+    #   \- position within the exon and the exon length (printed with \-F)
     # The annotation at the second position gives the position of the full
     # annotation
-    BCSQ=missense|CLASP1|ENST00000545861|\-|1174P>1174L|122106101G>A+122106102G>A
-    BCSQ=@122106101
+    BCSQ=@121348526
+    BCSQ=missense|CLASP1|ENST00000696935|protein_coding|\-|1488P>1488L|121348525G>A+121348526G>A|4463+4462/4680|39+39/41|195/207+194/207
 
     # A frame\-restoring combination of two frameshift insertions C>CG and T>TGG
     BCSQ=@46115084
@@ -2489,6 +2662,11 @@ see \fBCommon Options\fP
 see \fBCommon Options\fP
 .RE
 .sp
+\fB\-v, \-\-verbosity\fP \fIINT\fP
+.RS 4
+see \fBCommon Options\fP
+.RE
+.sp
 \fB\-W\fP[\fIFMT\fP]\fB, \-W\fP[=\fIFMT\fP]\fB, \-\-write\-index\fP[=\fIFMT\fP]
 .RS 4
 Automatically index the output file.  \fIFMT\fP is optional and can be
@@ -2503,7 +2681,7 @@ Without the \fB\-g\fP option, multi\-sample cross\-check of samples in \fIquery.
 .sp
 Note that the interpretation of the discordance score depends on the options provided (specifically \fB\-e\fP and
 \fB\-u\fP) and on the available annotations (FORMAT/PL vs FORMAT/GT).
-The discordance score can be interpreted as the number of mismatching genotypes if only GT\-vs\-GT matching is performed.
+The discordance score can be interpreted as the number of mismatching genotypes only if GT\-vs\-GT matching is performed.
 .sp
 \fB\-\-distinctive\-sites\fP \fINUM[,MEM[,DIR]]\fP
 .RS 4
@@ -2564,6 +2742,11 @@ Homozygous genotypes only, useful with low coverage data (requires \fB\-g, \-\-g
 .RS 4
 Include sites from query file (\fIqry:\fP) or genotype file (\fIgt:\fP) for which \fIEXPRESSION\fP is true.
 For valid expressions see \fBEXPRESSIONS\fP.
+.RE
+.sp
+\fB\-\-keep\-refs\fP
+.RS 4
+Include monoallelic sites in comparison, by default they are excluded
 .RE
 .sp
 \fB\-\-n\-matches\fP \fIINT\fP
@@ -2655,6 +2838,11 @@ the other tag. The output includes the number of sites that were matched by the 
 possible modes (for example GT\-vs\-GT or GT\-vs\-PL).
 .RE
 .sp
+\fB\-v, \-\-verbosity\fP \fIINT\fP
+.RS 4
+see \fBCommon Options\fP
+.RE
+.sp
 \fBExamples:\fP
 .sp
 .if n .RS 4
@@ -2702,6 +2890,11 @@ Running with \fB\-s 0\fP alone outputs the #CHROM header line only. Note that
 the list of samples, with each sample per line, can be obtained with \f(CRbcftools query\fP using
 the option \fB\-l, \-\-list\-samples\fP.
 .RE
+.sp
+\fB\-v, \-\-verbosity\fP \fIINT\fP
+.RS 4
+see \fBCommon Options\fP
+.RE
 .SS "bcftools index [\fIOPTIONS\fP] \fIin.bcf\fP|\fIin.vcf.gz\fP"
 .sp
 Creates index for bgzip compressed VCF/BCF files for random access. CSI
@@ -2743,6 +2936,11 @@ generate TBI\-format index for VCF files
 .RS 4
 see \fBCommon Options\fP
 .RE
+.sp
+\fB\-v, \-\-verbosity\fP \fIINT\fP
+.RS 4
+see \fBCommon Options\fP
+.RE
 .SS "Stats options:"
 .sp
 \fB\-a, \-\-all\fP
@@ -2771,7 +2969,7 @@ on the options, the program can output records from one (or more) files
 which have (or do not have) corresponding records with the same position
 in the other files.
 .sp
-\fB\-c, \-\-collapse\fP \fIsnps\fP|\fIindels\fP|\fIboth\fP|\fIall\fP|\fIsome\fP|\fInone\fP
+\fB\-c, \-\-collapse\fP \fIsnps\fP|\fIindels\fP|\fIboth\fP|\fIall\fP|\fIsome\fP|\fInone\fP|\fIid\fP
 .RS 4
 see \fBCommon Options\fP
 .RE
@@ -2855,6 +3053,11 @@ see \fBCommon Options\fP
 .RE
 .sp
 \fB\-\-targets\-overlap\fP \fI0\fP|\fI1\fP|\fI2\fP
+.RS 4
+see \fBCommon Options\fP
+.RE
+.sp
+\fB\-v, \-\-verbosity\fP \fIINT\fP
 .RS 4
 see \fBCommon Options\fP
 .RE
@@ -3032,6 +3235,7 @@ if two asterisks \fI**\fP are appended, the unobserved allele will be removed al
 .if n .RS 4
 .nf
 .fam C
+\-m exact       ..  require the exact same alleles
 \-m none        ..  no new multiallelics, output multiple records instead
 \-m snps        ..  allow multiallelic SNP records
 \-m indels      ..  allow multiallelic indel records
@@ -3098,6 +3302,11 @@ see \fBCommon Options\fP
 see \fBCommon Options\fP
 .RE
 .sp
+\fB\-v, \-\-verbosity\fP \fIINT\fP
+.RS 4
+see \fBCommon Options\fP
+.RE
+.sp
 \fB\-W\fP[\fIFMT\fP]\fB, \-W\fP[=\fIFMT\fP]\fB, \-\-write\-index\fP[=\fIFMT\fP]
 .RS 4
 Automatically index the output file.  \fIFMT\fP is optional and can be
@@ -3138,7 +3347,8 @@ Assume the quality is in the Illumina 1.3+ encoding.
 .sp
 \fB\-A, \-\-count\-orphans\fP
 .RS 4
-Do not skip anomalous read pairs in variant calling.
+Include anomalous read pairs in variant calling, i.e. reads with
+flag PAIRED but not PROPER_PAIR set. By default such reads are discarded.
 .RE
 .sp
 \fB\-b, \-\-bam\-list\fP \fIFILE\fP
@@ -3156,10 +3366,96 @@ by misalignments.
 .sp
 \fB\-C, \-\-adjust\-MQ\fP \fIINT\fP
 .RS 4
-Coefficient  for  downgrading mapping quality for reads containing
-excessive mismatches. Given a read with a phred\-scaled probability q of
-being generated from the mapped position, the new mapping quality is
-about sqrt((INT\-q)/INT)*INT. A zero value (the default) disables this functionality.
+Coefficient for downgrading mapping quality for reads containing
+excessive mismatches.  Mismatches are counted as a proportion of the
+number of aligned bases ("M", "X" or "=" CIGAR operations), along with
+their quality, to derive an upper\-bound of the mapping quality.
+Original mapping qualities lower than this are left intact, while
+higher ones are capped at the new adjusted score.
+.sp
+The exact formula is complex and likely tuned to specific instruments
+and specific alignment tools, so this option is disabled by default
+(indicated as having a zero value).  Variables in the formulae and
+their meaning are defined below.
+.sp
+.if n .RS 4
+.nf
+.fam C
+Variable    Meaning / formula
+M           The number of matching CIGAR bases (operation "M", "X" or "=").
+X           The number of substitutions with quality >= 13.
+SubQ        The summed quality of substitution bases included in X, capped
+            at a maximum of quality 33 per mismatching base.
+ClipQ       The summed quality of soft\-clipped or hard\-clipped bases. This
+            has no minimum or maximum quality threshold per base.  For
+            hard\-clipped bases the per\-base quality is taken as 13.
+
+T           SubQ \- 10 * log10(M^X / X!) + ClipQ/5
+Cap         MAX(0, INT * sqrt((INT \- T) / INT))
+.fam
+.fi
+.if n .RE
+.sp
+Some notes on the impact of this.
+.sp
+.RS 4
+.ie n \{\
+\h'-04'\(bu\h'+03'\c
+.\}
+.el \{\
+.  sp -1
+.  IP \(bu 2.3
+.\}
+As the number of mismatches increases, the mapping quality cap
+reduces, eventually resulting in discarded alignments.
+.RE
+.sp
+.RS 4
+.ie n \{\
+\h'-04'\(bu\h'+03'\c
+.\}
+.el \{\
+.  sp -1
+.  IP \(bu 2.3
+.\}
+High quality mismatches reduces the cap faster than low quality
+mismatches.
+.RE
+.sp
+.RS 4
+.ie n \{\
+\h'-04'\(bu\h'+03'\c
+.\}
+.el \{\
+.  sp -1
+.  IP \(bu 2.3
+.\}
+The starting INT value also acts as a hard cap on mapping quality,
+even when zero mismatches are observed.
+.RE
+.sp
+.RS 4
+.ie n \{\
+\h'-04'\(bu\h'+03'\c
+.\}
+.el \{\
+.  sp -1
+.  IP \(bu 2.3
+.\}
+Indels have no impact on the mapping quality.
+.sp
+The intent of this option is to work around aligners that compute a
+mapping quality using a local alignment without having any regard to
+the degree of clipping required or consideration of potential
+contamination or large scale insertions with respect to the reference.
+A record may align uniquely and have no close second match, but having
+a high number of mismatches may still imply that the reference is not
+the correct site.
+.sp
+However we do not recommend use of this parameter unless you fully
+understand the impact of it and have determined that it is appropriate
+for your sequencing technology.
+.RE
 .RE
 .sp
 \fB\-D, \-\-full\-BAQ\fP
@@ -3187,7 +3483,8 @@ in \fBsamtools mpileup\fP the default was highly likely to be increased and the
 This behavior was problematic when working with a combination of
 single\- and multi\-sample bams, therefore in \fBbcftools mpileup\fP the user
 is given the full control (and responsibility), and an informative message
-is printed instead [250]
+is printed instead. Passing zero for this option sets it to the highest possible
+value, effectively removing the depth limit [250]
 .RE
 .sp
 \fB\-E, \-\-redo\-BAQ\fP
@@ -3428,6 +3725,16 @@ will take care of this, but to write to an entirely numeric filename use \fB\-o
 see \fBCommon Options\fP
 .RE
 .sp
+\fB\-\-progress\fP[=\fIINT\fP]
+.RS 4
+Periodically print the current position (CHR:POS) of the pileup to standard
+error, to indicate how far the program has progressed. A line of the form
+"\f(CR[progress] mpileup: 1:1234567\fP" is printed for the first position and then
+about once every \fIINT\fP seconds; with \fIINT\fP=0 it is printed for every position.
+Positions outside the requested regions or targets may also be reported. Note
+that \fIINT\fP must follow with no space, e.g. \fB\-\-progress=10\fP. Default: 60.
+.RE
+.sp
 \fB\-\-threads\fP \fIINT\fP
 .RS 4
 see \fBCommon Options\fP
@@ -3453,6 +3760,11 @@ BQB.
 .fam
 .fi
 .if n .RE
+.RE
+.sp
+\fB\-v, \-\-verbosity\fP \fIINT\fP
+.RS 4
+see \fBCommon Options\fP
 .RE
 .sp
 \fB\-W\fP[\fIFMT\fP]\fB, \-W\fP[=\fIFMT\fP]\fB, \-\-write\-index\fP[=\fIFMT\fP]
@@ -3697,7 +4009,7 @@ but may not other aligners.
 .fam C
     bcftools mpileup \-Ou \-f ref.fa aln.bam | \(rs
     bcftools call \-Ou \-mv | \(rs
-    bcftools filter \-s LowQual \-e \*(Aq%QUAL<20 || DP>100\*(Aq > var.flt.vcf
+    bcftools filter \-s LowQual \-e \*(AqQUAL<20 || DP>100\*(Aq > var.flt.vcf
 .fam
 .fi
 .if n .RE
@@ -3718,7 +4030,7 @@ See also \fB\-\-atom\-overlaps\fP and \fB\-\-old\-rec\-tag\fP.
 .RS 4
 Alleles missing because of an overlapping variant can be set either
 to missing (.) or to the star alele (*), as recommended by
-the VCF specification. IMPORTANT: Note that asterisk is expaneded
+the VCF specification. IMPORTANT: Note that asterisk is expanded
 by shell and must be put in quotes or escaped by a backslash:
 .RE
 .sp
@@ -3757,6 +4069,7 @@ your VCF, do NOT use it for that purpose!!! (Instead see
 and
 \c
 .URL "http://samtools.github.io/bcftools/howtos/plugin.fixref.html" "" ".)"
+See also the option \fB\-N, \-\-no\-realign\fP.
 .RE
 .sp
 \fB\-d, \-\-rm\-dup\fP \fIsnps\fP|\fIindels\fP|\fIboth\fP|\fIall\fP|\fIexact\fP
@@ -3768,13 +4081,19 @@ See also \fB\-\-collapse\fP in \fBCommon Options\fP.
 \fB\-D, \-\-remove\-duplicates\fP
 .RS 4
 If a record is present in multiple files, output only the first instance.
-Alias for \fB\-d none\fP, deprecated.
+Alias for \fB\-d exact\fP, deprecated.
+.RE
+.sp
+\fB\-e, \-\-exclude\fP \fIEXPRESSION\fP
+.RS 4
+do not normalize input records for which \fIEXPRESSION\fP is true. For valid expressions see
+\fBEXPRESSIONS\fP. Note that duplicate removal ignores this option.
 .RE
 .sp
 \fB\-f, \-\-fasta\-ref\fP \fIFILE\fP
 .RS 4
 reference sequence. Supplying this option will turn on left\-alignment
-and normalization, however, see also the \fB\-\-do\-not\-normalize\fP
+and normalization, however, see also the \fB\-\-no\-realign\fP
 option below.
 .RE
 .sp
@@ -3789,6 +4108,12 @@ are encountered, discarding such tags. (Experimental, use at your own risk.)
 when a GFF file is provided, follow HGVS 3\(cqrule and right\-align variants in transcripts on the forward
 strand.  In case of overlapping transcripts, the default mode is to left\-align the variant. For a
 description of the supported GFF3 file format see \fBbcftools csq\fP.
+.RE
+.sp
+\fB\-i, \-\-include\fP \fIEXPRESSION\fP
+.RS 4
+normalize only input records for which \fIEXPRESSION\fP is true. For valid expressions see
+\fBEXPRESSIONS\fP. Note that duplicate removal ignores this option.
 .RE
 .sp
 \fB\-\-keep\-sum\fP \fITAG\fP[,...]
@@ -3821,16 +4146,24 @@ use the reference (\fI0\fP) or missing (\fI.\fP) allele for overlapping alleles 
 splitting multiallelic sites
 .RE
 .sp
+\fB\-N, \-\-no\-realign\fP [\fINUM\fP]
+.RS 4
+do not realign indels and symbolic alleles (normally performed
+when \fB\-f, \-\-fasta\-ref\fP option is provided). If \fINUM\fP is given,
+skip realignment only for events longer than \fINUM\fP bp. Note
+that \fINUM\fP must follow with no space, e.g. \fB\-N1000\fP or \fB\-\-no\-realign=1000\fP.
+Previously named \fB\-\-do\-not\-normalize\fP and did not accept an argument.
+.RE
+.sp
+\fB\-\-no\-update\fP \fILIST\fP
+.RS 4
+Do not recalculate INFO tags from GT.
+Currently supported tags: AC,AN
+.RE
+.sp
 \fB\-\-no\-version\fP
 .RS 4
 see \fBCommon Options\fP
-.RE
-.sp
-\fB\-N, \-\-do\-not\-normalize\fP
-.RS 4
-the \fI\-c s\fP option can be used to fix or set the REF allele from the
-reference \fI\-f\fP. The \fI\-N\fP option will not turn on indel normalisation
-as the \fI\-f\fP option normally implies
 .RE
 .sp
 \fB\-\-old\-rec\-tag\fP \fISTR\fP
@@ -3847,6 +4180,15 @@ see \fBCommon Options\fP
 \fB\-O, \-\-output\-type\fP \fIb\fP|\fIu\fP|\fIz\fP|\fIv\fP[0\-9]
 .RS 4
 see \fBCommon Options\fP
+.RE
+.sp
+\fB\-\-progress\fP[=\fIINT\fP]
+.RS 4
+Periodically print the position (CHR:POS) of the record being processed to
+standard error, to indicate how far the program has progressed. A line of the
+form "\f(CR[progress] norm: 1:1234567\fP" is printed for the first record and then
+about once every \fIINT\fP seconds; with \fIINT\fP=0 it is printed for every record.
+Note that \fIINT\fP must follow with no space, e.g. \fB\-\-progress=10\fP. Default: 60.
 .RE
 .sp
 \fB\-r, \-\-regions\fP \fIchr\fP|\fIchr:pos\fP|\fIchr:from\-to\fP|\fIchr:from\-\fP[,...]
@@ -3869,6 +4211,12 @@ see \fBCommon Options\fP
 when merging (\fI\-m+\fP), merged site is PASS only if all sites being merged PASS
 .RE
 .sp
+\fB\-S, \-\-sort\fP \fIpos\fP|\fIlex\fP
+.RS 4
+when splitting sites or processing duplicates, sort records on output by
+POS only (\fIpos\fP, the default) or by POS and lexicographically by REF+ALT (\fIlex\fP)
+.RE
+.sp
 \fB\-t, \-\-targets\fP \fILIST\fP
 .RS 4
 see \fBCommon Options\fP
@@ -3885,6 +4233,11 @@ see \fBCommon Options\fP
 .RE
 .sp
 \fB\-\-threads\fP \fIINT\fP
+.RS 4
+see \fBCommon Options\fP
+.RE
+.sp
+\fB\-v, \-\-verbosity\fP \fIINT\fP
 .RS 4
 see \fBCommon Options\fP
 .RE
@@ -3998,9 +4351,9 @@ adjacent colons, the system directories are also searched at that position
 in the list of directories.
 .RE
 .sp
-\fB\-v, \-\-verbose\fP
+\fB\-v, \-\-verbosity\fP \fIINT\fP
 .RS 4
-print debugging information to debug plugin failure
+see \fBCommon Options\fP
 .RE
 .sp
 \fB\-V, \-\-version\fP
@@ -4022,6 +4375,11 @@ add VariantKey INFO fields VKX and RSX
 \fBaf\-dist\fP
 .RS 4
 collect AF deviation stats and GT probability distribution given AF and assuming HWE
+.RE
+.sp
+\fBvrfs\fP
+.RS 4
+assess site noisiness (variant read frequency score) from a large number of unaffected parental samples
 .RE
 .sp
 \fBallele\-length\fP
@@ -4376,8 +4734,9 @@ determine parental origin of a CNV region
 .sp
 \fBprune\fP
 .RS 4
-prune sites by missingness, allele frequency or linkage disequilibrium.
-Alternatively, annotate sites with r2, Lewontin\(cqs D\*(Aq (PMID:19433632), Ragsdale\(cqs D (PMID:31697386).
+annotate sites with or prune sites by the number of variants within a window, Lewontin\(cqs D
+(doi:10.1093/molbev/msz265), Ragsdale\(cqs D (doi:10.1534/genetics.108.093153), or correlation
+coefficient r\-squared.
 .RE
 .sp
 \fBremove\-overlaps\fP
@@ -4422,7 +4781,7 @@ See \c
 for more.
 .RE
 .sp
-\fBtrio\-dnm2\fP
+\fBtrio\-dnm3\fP
 .RS 4
 screen variants for possible de\-novo mutations in trios
 .RE
@@ -4446,6 +4805,16 @@ annotate sites with the distance to the nearest variant
 \fBvariantkey\-hex\fP
 .RS 4
 generate unsorted VariantKey\-RSid index files in hexadecimal format
+.RE
+.sp
+\fBvcf2table\fP
+.RS 4
+print the variants as a set of tables
+.RE
+.sp
+\fBvrfs\fP
+.RS 4
+assess site noisiness (variant read frequency score) from a large number of reference samples
 .RE
 .SS "Examples:"
 .sp
@@ -4578,10 +4947,11 @@ see \fBCommon Options\fP
 see \fBCommon Options\fP
 .RE
 .sp
-\fB\-v, \-\-verbose\fP
+\fB\-v, \-\-verbosity\fP \fIINT\fP
 .RS 4
 verbose debugging output which gives hints about the thresholds and decisions made
 by the program. Note that the exact output can change between versions.
+See also \fBCommon Options\fP
 .RE
 .SS "Algorithm options:"
 .sp
@@ -4651,7 +5021,8 @@ fields will be still printed but instead of their actual value, \fISTR\fP will b
 .sp
 \fB\-H, \-\-print\-header\fP
 .RS 4
-print header
+print header. By default, the header is printed with column indices, e.g. "#[1]CHROM".
+These can be suppressed by giving the option twice, "\f(CR\-HH\fP".
 .RE
 .sp
 \fB\-i, \-\-include\fP \fIEXPRESSION\fP
@@ -4729,6 +5100,11 @@ print "." instead
 .RS 4
 process multiple VCFs listed in the file
 .RE
+.sp
+\fB\-\-verbosity\fP \fIINT\fP
+.RS 4
+see \fBCommon Options\fP
+.RE
 .SS "Format:"
 .sp
 .if n .RS 4
@@ -4740,6 +5116,7 @@ process multiple VCFs listed in the file
 %FIRST_ALT      Alias for %ALT{0}
 %FORMAT         Prints all FORMAT fields or a subset of samples with \-s or \-S
 %GT             Genotype (e.g. 0/1)
+%FUNCTION       Functions supported by the \-i/\-e filtering expressions (e.g. "[ %sSUM(FMT/AD)] %SUM(FMT/AD) %SUM(INFO/AD)")
 %INFO           Prints the whole INFO column
 %INFO/TAG       Any tag in the INFO column
 %IUPACGT        Genotype translated to IUPAC ambiguity codes (e.g. M instead of C/A)
@@ -4753,6 +5130,7 @@ process multiple VCFs listed in the file
 %TBCSQ          Translated FORMAT/BCSQ. See the csq command above for explanation and examples.
 %TGT            Translated genotype (e.g. C/A)
 %TYPE           Variant type (REF, SNP, MNP, INDEL, BND, OTHER)
+%VKX            VariantKey, biallelic hexadecimal encoding of CHROM,POS,REF,ALT (https://github.com/tecnickcom/variantkey)
 []              Format fields must be enclosed in brackets to loop over all samples
 \(rsn              new line
 \(rst              tab character
@@ -4853,6 +5231,15 @@ bcftools query \-f \*(Aq[%SAMPLE %GT %DP\(rsn]\*(Aq \-i \*(AqFMT/DP=1 |  FMT/DP=
 .fam
 .fi
 .if n .RE
+.sp
+.if n .RS 4
+.nf
+.fam C
+# Refer to ID column vs INFO/ID tag vs FORMAT/ID tag
+bcftools query \-f \*(AqcolumnID=%ID   infoID=%INFO/ID  [fmtID=%ID ]  [columnID=%/ID]\*(Aq
+.fam
+.fi
+.if n .RE
 .SS "bcftools reheader [\fIOPTIONS\fP] \fIfile.vcf.gz\fP"
 .sp
 Modify header of VCF/BCF files, change sample names.
@@ -4869,12 +5256,12 @@ the fai file will be removed
 new VCF header
 .RE
 .sp
-\fB\-o, \-\-output\fP \fIFILE\fP
+\fB\-n, \-\-samples\-list\fP \fILIST\fP
 .RS 4
-see \fBCommon Options\fP
+comma\-separated list of new sample names
 .RE
 .sp
-\fB\-s, \-\-samples\fP \fIFILE\fP
+\fB\-s, \-\-samples\fP \fIFILE\fP, \fB\-N, \-\-samples\-file\fP \fIFILE\fP
 .RS 4
 new sample names, one name per line, in the same order as they appear
 in the VCF file. Alternatively, only samples which need to be renamed
@@ -4882,6 +5269,11 @@ can be listed as "old_name new_name\(rsn" pairs separated by whitespaces,
 each on a separate line. If a sample name contains spaces, the
 spaces can be escaped using the backslash character, for example
 "Not\(rs a\(rs good\(rs sample\(rs name".
+.RE
+.sp
+\fB\-o, \-\-output\fP \fIFILE\fP
+.RS 4
+see \fBCommon Options\fP
 .RE
 .sp
 \fB\-T, \-\-temp\-prefix\fP \fIPATH\fP
@@ -4893,10 +5285,16 @@ this option is ignored, but left for compatibility with earlier versions of bcft
 .RS 4
 see \fBCommon Options\fP
 .RE
+.sp
+\fB\-v, \-\-verbosity\fP \fIINT\fP
+.RS 4
+see \fBCommon Options\fP
+.RE
 .SS "bcftools roh [\fIOPTIONS\fP] \fIfile.vcf.gz\fP"
 .sp
 A program for detecting runs of homo/autozygosity. Only bi\-allelic sites
-are considered.
+are considered. The results can be visualized in HTML/JavaScript using
+the \fBroh\-viz\fP script.
 .SS "The HMM model:"
 .sp
 .if n .RS 4
@@ -5093,6 +5491,11 @@ see \fBCommon Options\fP
 .RS 4
 see \fBCommon Options\fP
 .RE
+.sp
+\fB\-v, \-\-verbosity\fP \fIINT\fP
+.RS 4
+see \fBCommon Options\fP
+.RE
 .SS "HMM Options:"
 .sp
 \fB\-a, \-\-hw\-to\-az\fP \fIFLOAT\fP
@@ -5133,6 +5536,16 @@ see \fBCommon Options\fP
 .RS 4
 Use this directory to store temporary files. If the last six characters of the string DIR are XXXXXX,
 then these are replaced with a string that makes the directory name unique.
+.RE
+.sp
+\fB\-\-threads\fP \fIINT\fP
+.RS 4
+see \fBCommon Options\fP
+.RE
+.sp
+\fB\-v, \-\-verbosity\fP \fIINT\fP
+.RS 4
+see \fBCommon Options\fP
 .RE
 .sp
 \fB\-W\fP[\fIFMT\fP]\fB, \-W\fP[=\fIFMT\fP]\fB, \-\-write\-index\fP[=\fIFMT\fP]
@@ -5274,9 +5687,9 @@ see \fBCommon Options\fP
 collect Ts/Tv stats for any tag using the given binning [0:1:100]
 .RE
 .sp
-\fB\-v, \-\-verbose\fP
+\fB\-v, \-\-verbosity\fP \fIINT\fP
 .RS 4
-produce verbose per\-site and per\-sample output
+see \fBCommon Options\fP
 .RE
 .SS "bcftools view [\fIOPTIONS\fP] \fIfile.vcf.gz\fP [\fIREGION\fP [...]]"
 .sp
@@ -5324,6 +5737,15 @@ see \fBCommon Options\fP
 \fB\-o, \-\-output\fP \fIFILE\fP:
 output file name. If not present, the default is to print to standard output (stdout).
 .sp
+\fB\-\-progress\fP[=\fIINT\fP]
+.RS 4
+Periodically print the position (CHR:POS) of the record being processed to
+standard error, to indicate how far the program has progressed. A line of the
+form "\f(CR[progress] view: 1:1234567\fP" is printed for the first record and then
+about once every \fIINT\fP seconds; with \fIINT\fP=0 it is printed for every record.
+Note that \fIINT\fP must follow with no space, e.g. \fB\-\-progress=10\fP. Default: 60.
+.RE
+.sp
 \fB\-r, \-\-regions\fP \fIchr\fP|\fIchr:pos\fP|\fIchr:from\-to\fP|\fIchr:from\-\fP[,...]
 .RS 4
 see \fBCommon Options\fP
@@ -5359,6 +5781,11 @@ see \fBCommon Options\fP
 see \fBCommon Options\fP
 .RE
 .sp
+\fB\-\-verbosity\fP \fIINT\fP
+.RS 4
+see \fBCommon Options\fP
+.RE
+.sp
 \fB\-W\fP[\fIFMT\fP]\fB, \-W\fP[=\fIFMT\fP]\fB, \-\-write\-index\fP[=\fIFMT\fP]
 .RS 4
 Automatically index the output file.  \fIFMT\fP is optional and can be
@@ -5366,7 +5793,7 @@ one of "tbi" or "csi" depending on output file format.
 .RE
 .SS "Subset options:"
 .sp
-\fB\-A, \-\-trim\-unseen\-alleles\fP
+\fB\-A, \-\-trim\-unseen\-allele\fP
 .RS 4
 remove the unseen allele \fI<*>\fP or \fI<NON_REF>\fP at variant sites when the option is given once (\-A) or
 at all sites when the options is given twice (\fI\-AA\fP).
@@ -5525,7 +5952,7 @@ non\-missing genotype. Note that the missingness is determined from INFO/AN
 and AC tags when available to avoid parsing sample fields.
 .RE
 .sp
-\fB\-v, \-\-types\fP \fIsnps\fP|\fIindels\fP|\fImnps\fP|\fIother\fP
+\fB\-v, \-\-types\fP \fIsnps\fP|\fIindels\fP|\fImnps\fP|\fIref\fP|\fIbnd\fP|\fIother\fP|\fIoverlap\fP
 .RS 4
 comma\-separated list of variant types to select. Site is selected if
 any of the ALT alleles is of the type requested. Types are determined
@@ -5534,7 +5961,7 @@ like INFO/INDEL or INFO/VT. Use \fB\-\-include\fP to select based on INFO
 tags.
 .RE
 .sp
-\fB\-V, \-\-exclude\-types\fP \fIsnps\fP|\fIindels\fP|\fImnps\fP|\fIref\fP|\fIbnd\fP|\fIother\fP
+\fB\-V, \-\-exclude\-types\fP \fIsnps\fP|\fIindels\fP|\fImnps\fP|\fIref\fP|\fIbnd\fP|\fIother\fP|\fIoverlap\fP
 .RS 4
 comma\-separated list of variant types to exclude. Site is excluded if
 any of the ALT alleles is of the type requested. Types are determined
@@ -5650,6 +6077,64 @@ plot\-vcfstats \-p outdir file.vchk
 # The final looks can be customized by editing the generated
 # \*(Aqoutdir/plot.py\*(Aq script and re\-running manually
 cd outdir && python plot.py && pdflatex summary.tex
+.fam
+.fi
+.if n .RE
+.SS "roh\-viz [\fIOPTIONS\fP]"
+.sp
+Script for visualizing the output of \fBbcftools roh\fP. It creates
+a HTML/JavaScript document which can be interactively viewed in your favorite
+web browser.
+.sp
+\fB\-i, \-\-RoH\-file\fP \fIFILE\fP
+.RS 4
+Output of bcftools/roh
+.RE
+.sp
+\fB\-l, \-\-min\-length\fP \fINUM\fP
+.RS 4
+Minimum length of ROH [1e6]
+.RE
+.sp
+\fB\-o, \-\-output\fP \fIFILE\fP
+.RS 4
+HTML output file
+.RE
+.sp
+\fB\-r, \-\-regions\fP \fILIST\fP
+.RS 4
+List of chromosomes/regions
+.RE
+.sp
+\fB\-s, \-\-samples\fP \fILIST\fP
+.RS 4
+List of samples to show
+.RE
+.sp
+\fB\-v, \-\-VCF\-file\fP \fIFILE\fP
+.RS 4
+VCF file to determine homozygosity rate
+.RE
+.sp
+\fB\-h, \-?, \-\-help\fP
+This help message
+.sp
+\fBExample:\fP
+.sp
+.if n .RS 4
+.nf
+.fam C
+# Find RoH regions
+bcftools roh \-\-AF\-dflt 0.5 \-G 30 \-Or \-o roh.txt file.bcf
+.fam
+.fi
+.if n .RE
+.sp
+.if n .RS 4
+.nf
+.fam C
+# Create HTML/JavaScript visualization
+roh\-viz \-r roh.txt \-v file.bcf \-o output.html
 .fam
 .fi
 .if n .RE
@@ -6068,8 +6553,8 @@ they will evaluate to a vector of per\-sample values when applied on FORMAT tags
 .if n .RS 4
 .nf
 .fam C
-SMPL_MAX, SMPL_MIN, SMPL_AVG, SMPL_MEAN, SMPL_MEDIAN, SMPL_STDEV, SMPL_SUM,
-sMAX, sMIN, sAVG, sMEAN, sMEDIAN, sSTDEV, sSUM
+SMPL_MAX, SMPL_MIN, SMPL_AVG, SMPL_MEAN, SMPL_MEDIAN, SMPL_STDEV, SMPL_SUM, SMPL_COUNT,
+sMAX, sMIN, sAVG, sMEAN, sMEDIAN, sSTDEV, sSUM, sCOUNT
 .fam
 .fi
 .if n .RE
@@ -6083,8 +6568,8 @@ sMAX, sMIN, sAVG, sMEAN, sMEDIAN, sSTDEV, sSUM
 .  sp -1
 .  IP \(bu 2.3
 .\}
-two\-tailed binomial test. Note that for N=0 the test evaluates to a missing value
-and when FORMAT/GT is used to determine the vector indices, it evaluates to 1 for
+two\-tailed binomial and fisher test. Note that for N=0 the test evaluates to a missing
+value and when FORMAT/GT is used to determine the vector indices, it evaluates to 1 for
 homozygous genotypes.
 .sp
 .if n .RS 4
@@ -6093,6 +6578,17 @@ homozygous genotypes.
 binom(FMT/AD)                .. GT can be used to determine the correct index
 binom(AD[0],AD[1])           .. or the fields can be given explicitly
 phred(binom())               .. the same as binom but phred\-scaled
+.fam
+.fi
+.if n .RE
+.sp
+.if n .RS 4
+.nf
+.fam C
+fisher(INFO/DP4)
+fisher(FORMAT/DP4)
+fisher(FMT/ADF,FMT/ADR)              .. GT can be used to determine the correct indices
+fisher(FMT/ADF[:0,1],FMT/ADR[:0,1])  .. or the fields can be given explicitly
 .fam
 .fi
 .if n .RE
@@ -6108,10 +6604,10 @@ phred(binom())               .. the same as binom but phred\-scaled
 .\}
 variables calculated on the fly if not present: number of alternate alleles;
 number of samples; count of alternate alleles; minor allele count (similar to
-AC but is always smaller than 0.5); frequency of alternate alleles (AF=AC/AN);
+AC but always picks the allele with frequency smaller than 0.5); frequency of alternate alleles (AF=AC/AN);
 frequency of minor alleles (MAF=MAC/AN); number of alleles in called genotypes;
 number of samples with missing genotype; fraction of samples with missing genotype;
-indel length (deletions negative, insertions positive)
+indel length (deletions negative, insertions positive, balanced substitutions zero)
 .sp
 .if n .RS 4
 .nf
@@ -6259,7 +6755,7 @@ compute the resulting vector C:
 .  sp -1
 .  IP \(bu 2.3
 .\}
-C_i = A_i + B_i when length(A)==B(A) and sets length\(co=length(A)
+C_i = A_i + B_i when length(A)==B(A) and sets length(C)=length(A)
 .RE
 .sp
 .RS 4
@@ -6270,7 +6766,7 @@ C_i = A_i + B_i when length(A)==B(A) and sets length\(co=length(A)
 .  sp -1
 .  IP \(bu 2.3
 .\}
-C_i = A_i + B_0 when length(B)=1 and sets length\(co=length(A)
+C_i = A_i + B_0 when length(B)=1 and sets length(C)=length(A)
 .RE
 .sp
 .RS 4
@@ -6281,7 +6777,7 @@ C_i = A_i + B_0 when length(B)=1 and sets length\(co=length(A)
 .  sp -1
 .  IP \(bu 2.3
 .\}
-C_i = A_0 + B_i when length(A)=1 and sets length\(co=length(B)
+C_i = A_0 + B_i when length(A)=1 and sets length(C)=length(B)
 .RE
 .sp
 .RS 4
@@ -6436,7 +6932,7 @@ that the whole expression is passed to the program as intended:
 .if n .RS 4
 .nf
 .fam C
-bcftools view \-i \*(Aq%ID!="." & MAF[0]<0.01\*(Aq
+bcftools view \-i \*(AqID!="." & MAF[0]<0.01\*(Aq
 .fam
 .fi
 .if n .RE

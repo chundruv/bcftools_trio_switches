@@ -1,6 +1,6 @@
 /* The MIT License
 
-   Copyright (c) 2015-2023 Genome Research Ltd.
+   Copyright (c) 2015-2026 Genome Research Ltd.
 
    Author: Petr Danecek <pd3@sanger.ac.uk>
 
@@ -34,7 +34,7 @@
 #include <htslib/kseq.h>
 #include <htslib/vcf.h>
 #include <htslib/khash_str2int.h>
-#include <htslib/kbitset.h>
+#include <htslib/faidx.h>
 #include "bcftools.h"
 #include "filter.h"
 
@@ -53,6 +53,10 @@
 #define SET_TYPE    (1<<12)
 #define SET_VAF     (1<<13)
 #define SET_VAF1    (1<<14)
+#define SET_CTX     (1<<15)
+#define SET_CPG     (1<<16)
+
+#define REF_CACHE_SIZE (1<<20)
 
 typedef struct _args_t args_t;
 typedef struct _ftf_t ftf_t;
@@ -73,12 +77,15 @@ struct _ftf_t
 typedef struct
 {
     int nhom, nhet, nhemi, nac;
+    int nhom_diploid, nhet_diploid;
 }
 counts_t;
 
+typedef enum { GT_HOM, GT_HET, GT_HEMI, GT_OTHER } gt_class_t;
+
 struct _pop_t
 {
-    int ns;
+    int ns, ndiploid, has_polyploid;
     int ncounts, mcounts;
     counts_t *counts;
     char *name, *suffix;
@@ -98,7 +105,13 @@ struct _args_t
     double *hwe_probs;
     int mhwe_probs;
     kstring_t str;
-    kbitset_t *bset;
+    int *called_alleles, mcalled_alleles;
+
+    // for tags requiring reference sequence
+    faidx_t *fai;
+    char *ref_seq;
+    hts_pos_t ref_beg, ref_end, ref_len;
+    int ref_rid, ctx_len;
 };
 
 static args_t *args;
@@ -112,7 +125,7 @@ const char *usage(void)
 {
     return
         "\n"
-        "About: Set INFO tags AF, AC, AC_Hemi, AC_Hom, AC_Het, AN, ExcHet, HWE, MAF, NS\n"
+        "About: Set INFO tags AF, AC, AC_Hemi, AC_Hom, AC_Het, AN, CpG, CTX, ExcHet, HWE, MAF, NS\n"
         "       FORMAT tag VAF, custom INFO/TAG=func(FMT/TAG).\n"
         "       See examples below, run with -l for detailed description.\n"
         "Usage: bcftools +fill-tags [General Options] -- [Plugin Options]\n"
@@ -120,10 +133,12 @@ const char *usage(void)
         "   run \"bcftools plugin\" for a list of common options\n"
         "\n"
         "Plugin options:\n"
-        "   -d, --drop-missing          do not count half-missing genotypes \"./1\" as hemizygous\n"
-        "   -l, --list-tags             list available tags with description\n"
-        "   -t, --tags LIST             list of output tags, \"all\" for all tags\n"
-        "   -S, --samples-file FILE     list of samples (first column) and comma-separated list of populations (second column)\n"
+        "       --ctx-len INT           Used with the CTX tag, requires an odd number [3]\n"
+        "   -d, --drop-missing          Do not count half-missing genotypes \"./1\" as hemizygous\n"
+        "   -f, --fasta-ref FILE        For tags which require reference sequence (CpG, CTX)\n"
+        "   -l, --list-tags             List available tags with description\n"
+        "   -t, --tags LIST             List of output tags, \"all\" for all tags\n"
+        "   -S, --samples-file FILE     List of samples (first column) and comma-separated list of populations (second column)\n"
         "\n"
         "Example:\n"
         "   # Print a detailed list of available tags\n"
@@ -143,6 +158,13 @@ const char *usage(void)
         "\n"
         "   # Calculate per-sample read depth (FORMAT/DP) from per-sample allelic depths (FORMAT/AD)\n"
         "   bcftools +fill-tags in.bcf -Ob -o out.bcf -- -t 'FORMAT/DP:1=int(smpl_sum(FORMAT/AD))'\n"
+        "\n"
+        "   # Add number of samples which pass (INFO/good) and fail (INFO/bad) a binomial test\n"
+        "   bcftools +fill-tags in.bcf -- -t 'good=N_PASS(binom(FMT/AD[:0],FMT/AD[:1])>=1e-5)','bad=N_PASS(binom(FMT/AD[:0],FMT/AD[:1])<1e-5)'\n"
+        "\n"
+        "   # Annotate with phred-scaled p-value of fisher exact test, use the DP4 or ADF,ADR tags\n"
+        "   bcftools +fill-tags in.bcf -- -t 'FMT/FT:1=phred(fisher(FMT/DP4))'\n"
+        "   bcftools +fill-tags in.bcf -- -t 'FMT/FT:1=phred(fisher(FMT/ADF,FMT/ADR))'\n"
         "\n"
         "   # Annotate with allelic fraction\n"
         "   bcftools +fill-tags in.bcf -Ob -o out.bcf -- -t FORMAT/VAF\n"
@@ -164,17 +186,17 @@ void parse_samples(args_t *args, char *fname)
         // NA12400 GRP1
         // NA18507 GRP1,GRP2
         char *pop_names = str.s + str.l - 1;
-        while ( pop_names >= str.s && isspace(*pop_names) ) pop_names--;
+        while ( pop_names >= str.s && isspace_c(*pop_names) ) pop_names--;
         if ( pop_names <= str.s ) error("Could not parse the file: %s\n", str.s);
         pop_names[1] = 0;   // trailing spaces
-        while ( pop_names >= str.s && !isspace(*pop_names) ) pop_names--;
+        while ( pop_names >= str.s && !isspace_c(*pop_names) ) pop_names--;
         if ( pop_names <= str.s ) error("Could not parse the file: %s\n", str.s);
 
-        char *smpl = pop_names++;
-        while ( smpl >= str.s && isspace(*smpl) ) smpl--;
-        if ( smpl <= str.s+1 ) error("Could not parse the file: %s\n", str.s);
-        smpl[1] = 0;
-        smpl = str.s;
+        char *tmp = pop_names++;
+        while ( tmp > str.s && isspace_c(*tmp) ) tmp--;
+        if ( tmp < str.s ) error("Could not parse the file: %s\n", str.s);
+        tmp[1] = 0;
+        char *smpl = str.s;
 
         int ismpl = bcf_hdr_id2int(args->in_hdr,BCF_DT_SAMPLE,smpl);
         if ( ismpl<0 )
@@ -276,7 +298,7 @@ void ftf_destroy(pop_t *pop)
 static inline int32_t int32_from_double(double src)
 {
     if (bcf_double_is_missing_or_vector_end(src)) return bcf_int32_missing;
-    else return (int)src;
+    else return (int)round(src);
 }
 
 int ftf_filter_expr(args_t *args, bcf1_t *rec, pop_t *pop, ftf_t *ftf)
@@ -311,6 +333,9 @@ int ftf_filter_expr(args_t *args, bcf1_t *rec, pop_t *pop, ftf_t *ftf)
     }
     else
     {
+        if ( nval1*rec->n_sample > nval )
+            error("Error: The expression returned %d value(s) total but %d value(s) per sample are required; there are %d samples\n",nval,nval1,rec->n_sample);
+
         int nfill = ftf->len==BCF_VL_FIXED ? ftf->cnt : nval1;
         int ncopy = nval1 < nfill ? nval1 : nfill;
         if ( ftf->type==BCF_HT_REAL )
@@ -342,12 +367,17 @@ int ftf_filter_expr(args_t *args, bcf1_t *rec, pop_t *pop, ftf_t *ftf)
         error("Error occurred while updating %s at %s:%"PRId64"\n", args->str.s,bcf_seqname(args->in_hdr,rec),(int64_t) rec->pos+1);
     return 0;
 }
-void hdr_append(args_t *args, char *fmt)
-{
-    int i;
-    for (i=0; i<args->npop; i++)
-        bcf_hdr_printf(args->out_hdr, fmt, args->pop[i].suffix,*args->pop[i].name ? " in " : "",args->pop[i].name);
-}
+
+// This is implemented as a macro so the compiler can properly validate the
+// printf format string.
+#define hdr_append(args, fmt) \
+do { \
+    int i; \
+    for (i=0; i<args->npop; i++) \
+        bcf_hdr_printf(args->out_hdr, fmt, args->pop[i].suffix,*args->pop[i].name ? " in " : "",args->pop[i].name); \
+} while (0)
+
+
 int parse_func_pop(args_t *args, pop_t *pop, char *tag_expr, char *expr)
 {
     pop->nftf++;
@@ -460,6 +490,8 @@ int parse_func(args_t *args, char *tag_expr, char *expr)
         ret |= parse_func_pop(args,&args->pop[i],tag_expr,expr);
     return ret;
 }
+
+extern char **parse_tag_list(const char *string, int *_n);
 uint32_t parse_tags(args_t *args, const char *str)
 {
     if ( !args->in_hdr ) error("%s", usage());
@@ -467,17 +499,17 @@ uint32_t parse_tags(args_t *args, const char *str)
     args->warned = 0;
     uint32_t flag = 0;
     int i, n_tags;
-    char **tags = hts_readlist(str, 0, &n_tags), *ptr;
+    char **tags = parse_tag_list(str, &n_tags), *ptr;
     for(i=0; i<n_tags; i++)
     {
         if ( !strcasecmp(tags[i],"all") )
         {
-            flag |= ~(SET_END|SET_TYPE);
+            flag |= ~(SET_END|SET_TYPE|SET_CTX|SET_CPG);
             // include F_MISSING as part of 'all', which requires explicitly
             // initialising it as a filter expression not just setting a
             // bitfield flag.
-            flag |= parse_func(args,"F_MISSING=F_MISSING","F_MISSING");
-            args->warned = ~(SET_END|SET_TYPE);
+            flag |= parse_func(args,"F_MISSING:1=F_MISSING","F_MISSING");
+            args->warned = ~(SET_END|SET_TYPE|SET_CTX|SET_CPG);
             args->unpack |= BCF_UN_FMT;
         }
         else if ( !strcasecmp(tags[i],"AN") || !strcasecmp(tags[i],"INFO/AN") ) { flag |= SET_AN; args->unpack |= BCF_UN_FMT; }
@@ -494,8 +526,10 @@ uint32_t parse_tags(args_t *args, const char *str)
         else if ( !strcasecmp(tags[i],"VAF1") || !strcasecmp(tags[i],"FORMAT/VAF1") ) { flag |= SET_VAF1; args->unpack |= BCF_UN_FMT; }
         else if ( !strcasecmp(tags[i],"END") || !strcasecmp(tags[i],"INFO/END")  ) flag |= SET_END;
         else if ( !strcasecmp(tags[i],"TYPE") || !strcasecmp(tags[i],"INFO/TYPE")  ) flag |= SET_TYPE;
-        else if ( !strcasecmp(tags[i],"F_MISSING") || !strcasecmp(tags[i],"INFO/F_MISSING")  ) { flag |= parse_func(args,"F_MISSING=F_MISSING","F_MISSING"); args->unpack |= BCF_UN_FMT; }
+        else if ( !strcasecmp(tags[i],"F_MISSING") || !strcasecmp(tags[i],"INFO/F_MISSING")  ) { flag |= parse_func(args,"F_MISSING:1=F_MISSING","F_MISSING"); args->unpack |= BCF_UN_FMT; }
         else if ( (ptr=strchr(tags[i],'=')) ) { flag |= parse_func(args,tags[i],ptr+1);  args->unpack |= BCF_UN_FMT; }
+        else if ( !strcasecmp(tags[i],"CTX") || !strcasecmp(tags[i],"INFO/CTX") ) flag |= SET_CTX;
+        else if ( !strcasecmp(tags[i],"CpG") || !strcasecmp(tags[i],"INFO/CpG") ) { flag |= SET_CPG; args->unpack |= BCF_UN_STR; }
         else
         {
             fprintf(stderr,"Error parsing \"--tags %s\": the tag \"%s\" is not supported\n", str,tags[i]);
@@ -516,9 +550,12 @@ void list_tags(void)
         "INFO/AC_Hemi   Number:A  Type:Integer  ..  Allele counts in hemizygous genotypes\n"
         "INFO/AF        Number:A  Type:Float    ..  Allele frequency from FMT/GT or AC,AN if FMT/GT is not present\n"
         "INFO/AN        Number:1  Type:Integer  ..  Total number of alleles in called genotypes\n"
+        "INFO/CpG       Number:1  Type:String   ..  CpG change relative to REF considering all ALTs:\n"
+        "                                               C=created, D=destroyed, B=both, N=CpG present and unchanged; requires --fasta-ref\n"
+        "INFO/CTX       Number:1  Type:String   ..  N-nt reference context centered at POS; requires --fasta-ref, see also --ctx-len\n"
         "INFO/ExcHet    Number:A  Type:Float    ..  Test excess heterozygosity; 1=good, 0=bad\n"
         "INFO/END       Number:1  Type:Integer  ..  End position of the variant\n"
-        "INFO/F_MISSING Number:1  Type:Float    ..  Fraction of missing genotypes (all samples, experimental)\n"
+        "INFO/F_MISSING Number:1  Type:Float    ..  Fraction of missing genotypes, synonymous with 'F_MISSING=F_PASS(GT=\"mis\")'\n"
         "INFO/HWE       Number:A  Type:Float    ..  HWE test (PMID:15789306); 1=good, 0=bad\n"
         "INFO/MAF       Number:1  Type:Float    ..  Frequency of the second most common allele\n"
         "INFO/NS        Number:1  Type:Integer  ..  Number of samples with data\n"
@@ -536,9 +573,12 @@ int init(int argc, char **argv, bcf_hdr_t *in, bcf_hdr_t *out)
     args = (args_t*) calloc(1,sizeof(args_t));
     args->in_hdr  = in;
     args->out_hdr = out;
-    char *samples_fname = NULL, *tags_str = "all";
+    args->ctx_len = 3;
+    char *samples_fname = NULL, *tags_str = "all", *ref_fname = NULL;
     static struct option loptions[] =
     {
+        {"fasta-ref",1,0,'f'},
+        {"ctx-len",1,0,1},
         {"list-tags",0,0,'l'},
         {"drop-missing",0,0,'d'},
         {"tags",1,0,'t'},
@@ -546,10 +586,19 @@ int init(int argc, char **argv, bcf_hdr_t *in, bcf_hdr_t *out)
         {0,0,0,0}
     };
     int c;
-    while ((c = getopt_long(argc, argv, "?ht:dS:l",loptions,NULL)) >= 0)
+    long len;
+    char *tmp;
+    while ((c = getopt_long(argc, argv, "?ht:dS:lf:",loptions,NULL)) >= 0)
     {
         switch (c)
         {
+            case 'f': ref_fname = optarg; break;
+            case  1 :
+                len = strtol(optarg,&tmp,10);
+                if ( *tmp || len<3 || !(len&1) || len>REF_CACHE_SIZE )
+                    error("The context length must be an odd integer between 3 and %d: --ctx-len %s\n", REF_CACHE_SIZE-1,optarg);
+                args->ctx_len = (int)len;
+                break;
             case 'l': list_tags(); break;
             case 'd': args->drop_missing = 1; break;
             case 't': tags_str = optarg; break;
@@ -571,6 +620,14 @@ int init(int argc, char **argv, bcf_hdr_t *in, bcf_hdr_t *out)
 
     args->tags |= parse_tags(args,tags_str);
 
+    if ( args->tags & (SET_CTX|SET_CPG) )
+    {
+        if ( !ref_fname ) error("The CTX and CpG tags require --fasta-ref FILE\n");
+        args->fai = fai_load(ref_fname);
+        if ( !args->fai ) error("Could not load the reference FASTA: %s\n",ref_fname);
+        args->ref_rid = -1;
+    }
+
     if ( args->tags & SET_AN ) hdr_append(args, "##INFO=<ID=AN%s,Number=1,Type=Integer,Description=\"Total number of alleles in called genotypes%s%s\">");
     if ( args->tags & SET_AC ) hdr_append(args, "##INFO=<ID=AC%s,Number=A,Type=Integer,Description=\"Allele count in genotypes%s%s\">");
     if ( args->tags & SET_NS ) hdr_append(args, "##INFO=<ID=NS%s,Number=1,Type=Integer,Description=\"Number of samples with data%s%s\">");
@@ -585,6 +642,8 @@ int init(int argc, char **argv, bcf_hdr_t *in, bcf_hdr_t *out)
     if ( args->tags & SET_ExcHet ) hdr_append(args, "##INFO=<ID=ExcHet%s,Number=A,Type=Float,Description=\"Test excess heterozygosity%s%s; 1=good, 0=bad\">");
     if ( args->tags & SET_VAF ) bcf_hdr_append(args->out_hdr, "##FORMAT=<ID=VAF,Number=A,Type=Float,Description=\"The fraction of reads with alternate allele (nALT/nSumAll)\">");
     if ( args->tags & SET_VAF1 ) bcf_hdr_append(args->out_hdr, "##FORMAT=<ID=VAF1,Number=1,Type=Float,Description=\"The fraction of reads with alternate alleles (nSumALT/nSumAll)\">");
+    if ( args->tags & SET_CTX ) bcf_hdr_printf(args->out_hdr, "##INFO=<ID=CTX,Number=1,Type=String," "Description=\"%d-base reference context centered at POS\">", args->ctx_len);
+    if ( args->tags & SET_CPG ) bcf_hdr_append(args->out_hdr, "##INFO=<ID=CpG,Number=1,Type=String," "Description=\"CpG change relative to REF considering all ALTs: C=created, D=destroyed, B=both; N=CpG present and unchanged\">");
 
     int i, max_unpack_bit = 0;
     for (i=0; i<=3; i++)
@@ -669,23 +728,27 @@ void calc_hwe(args_t *args, int nref, int nalt, int nhet, float *p_hwe, float *p
     *p_hwe = prob;
 }
 
-static inline void set_counts(pop_t *pop, int is_half, int is_hom, int is_hemi, kbitset_t *bset)
+static inline void set_counts(pop_t *pop, const int *alleles, int nals, int ploidy, gt_class_t gt_class)
 {
-    kbitset_iter_t itr;
-    int i;
-    kbs_start(&itr);
-    while ((i = kbs_next(bset, &itr)) >= 0)
+    int is_diploid = ploidy==2 && nals==2;
+    for (int i=0; i<nals; i++)
     {
-        if ( is_half ) pop->counts[i].nac++;
-        else if ( !is_hom ) pop->counts[i].nhet++;
-        else if ( !is_hemi ) pop->counts[i].nhom += 2;
-        else pop->counts[i].nhemi++;
+        counts_t *counts = &pop->counts[alleles[i]];
+        switch (gt_class)
+        {
+            case GT_HOM:  counts->nhom++; counts->nhom_diploid += is_diploid; break;
+            case GT_HET:  counts->nhet++; counts->nhet_diploid += is_diploid; break;
+            case GT_HEMI: counts->nhemi++; break;
+            case GT_OTHER: counts->nac++; break;
+        }
     }
     pop->ns++;
+    pop->ndiploid += is_diploid;
+    pop->has_polyploid |= ploidy > 2;
 }
 static void clean_counts(pop_t *pop, int nals)
 {
-    pop->ns = 0;
+    pop->ns = pop->ndiploid = pop->has_polyploid = 0;
     memset(pop->counts,0,sizeof(counts_t)*nals);
 }
 static int cmpfloat_desc(const void *a, const void *b)
@@ -713,38 +776,39 @@ static void process_fmt(bcf1_t *rec)
     for (i=0; i<args->npop; i++)
         clean_counts(&args->pop[i], rec->n_allele);
 
-    if ( kbs_resize(&args->bset, rec->n_allele) < 0 ) error("kbs_resize: failed to store %d bits\n", rec->n_allele);
+    hts_expand(int,fmt_gt->n,args->mcalled_alleles,args->called_alleles);
 
     #define BRANCH_INT(type_t,vector_end) \
     { \
         for (i=0; i<nsmpl; i++) \
         { \
             type_t *p = (type_t*) (fmt_gt->p + i*fmt_gt->size); \
-            int ial, nbits = 0, nals = 0, is_half, is_hom, is_hemi; \
-            kbs_clear(args->bset); \
+            int ial, is_hom = 1, nals = 0; /* number of als called in the genotype */\
             for (ial=0; ial<fmt_gt->n; ial++) \
             { \
                 if ( p[ial]==vector_end ) break; /* smaller ploidy */ \
                 if ( bcf_gt_is_missing(p[ial]) ) continue; /* missing allele */ \
                 int idx = bcf_gt_allele(p[ial]); \
-                nals++; \
                 \
                 if ( idx >= rec->n_allele ) \
                     error("Incorrect allele (\"%d\") in %s at %s:%"PRId64"\n",idx,args->in_hdr->samples[i],bcf_seqname(args->in_hdr,rec),(int64_t) rec->pos+1); \
-                if ( !kbs_exists(args->bset, idx) ) nbits++; \
-                kbs_insert(args->bset, idx); \
+                if ( nals && idx!=args->called_alleles[0] ) is_hom = 0; \
+                args->called_alleles[nals++] = idx; \
             } \
-            if ( nals==0 ) continue; /* missing genotype */ \
-            is_hom = nbits==1 ? 1 : 0; /* only one bit is set for homs */ \
-            if ( nals!=ial ) \
-            { \
-                if ( args->drop_missing ) is_hemi = 0, is_half = 1; \
-                else is_hemi = 1, is_half = 0; \
-            } \
-            else if ( nals==1 ) is_hemi = 1, is_half = 0; \
-            else is_hemi = 0, is_half = 0; \
+            if ( nals==0 ) continue; /* no called alleles, missing genotype */ \
+            gt_class_t gt_class; \
+            /*
+                Any partial call with --drop-missing                 GT_OTHER
+                One called copy, e.g. 1/././.                        GT_HEMI
+                Multiple identical called copies, e.g. 1/1/./.       GT_OTHER, the missing slots leave homozygosity unresolved
+                Two or more distinct called alleles, e.g. 0/1/1/.    GT_HET
+            */ \
+            if ( nals!=ial && (args->drop_missing || (is_hom && nals>1)) ) gt_class = GT_OTHER; \
+            else if ( nals==1 ) gt_class = GT_HEMI; \
+            else if ( is_hom ) gt_class = GT_HOM; \
+            else gt_class = GT_HET; \
             pop_t **pop = &args->smpl2pop[i*(args->npop+1)]; \
-            while ( *pop ) { set_counts(*pop,is_half,is_hom,is_hemi,args->bset); pop++; } \
+            while ( *pop ) { set_counts(*pop,args->called_alleles,nals,ial,gt_class); pop++; } \
         } \
     }
     switch (fmt_gt->type) {
@@ -892,14 +956,19 @@ static void process_fmt(bcf1_t *rec)
             {
                 pop_t *pop = &args->pop[i];
                 memset(args->farr,  0, sizeof(*args->farr)*(2*rec->n_allele));
-                int nref_tot = pop->counts[0].nhom;
-                for (j=0; j<rec->n_allele; j++) nref_tot += pop->counts[j].nhet;   // NB this neglects multiallelic genotypes
+                int nref_tot = pop->counts[0].nhom_diploid;
+                for (j=0; j<rec->n_allele; j++) nref_tot += pop->counts[j].nhet_diploid;   // NB this neglects multiallelic genotypes
                 for (j=1; j<rec->n_allele; j++)
                 {
-                    int nref = nref_tot - pop->counts[j].nhet;
-                    int nalt = pop->counts[j].nhet + pop->counts[j].nhom;
-                    int nhet = pop->counts[j].nhet;
-                    if ( nref>0 && nalt>0 )
+                    int nhet = pop->counts[j].nhet_diploid;
+                    int nref = nref_tot - nhet;
+                    int nalt = nhet + pop->counts[j].nhom_diploid;
+                    if ( pop->has_polyploid && !pop->ndiploid )
+                    {
+                        bcf_float_set_missing(fhwe[j-1]);
+                        bcf_float_set_missing(fexc_het[j-1]);
+                    }
+                    else if ( nref>0 && nalt>0 )
                         calc_hwe(args, nref, nalt, nhet, &fhwe[j-1], &fexc_het[j-1]);
                     else
                         fhwe[j-1] = fexc_het[j-1] = 1;
@@ -930,14 +999,20 @@ static void process_info_af(bcf1_t *rec)
     int n = bcf_get_info_int32(args->in_hdr,rec,"AN",&args->iarr,&args->miarr);
     if ( n!=1 ) return;
     int an = args->iarr[0];
-    if ( !an ) return;
+    if ( !an || an==bcf_int32_missing ) return;
 
     n = bcf_get_info_int32(args->in_hdr,rec,"AC",&args->iarr,&args->miarr);
     if ( n!=rec->n_allele-1 ) return;
 
     hts_expand(float,n,args->mfarr,args->farr);
     int i;
-    for (i=0; i<n; i++) args->farr[i] = (double)args->iarr[i]/an;
+    for (i=0; i<n; i++)
+    {
+        if ( args->iarr[i]==bcf_int32_missing || args->iarr[i]==bcf_int32_vector_end )
+            bcf_float_set_missing(args->farr[i]);
+        else
+            args->farr[i] = (double)args->iarr[i]/an;
+    }
 
     if ( bcf_update_info_float(args->out_hdr,rec,"AF", args->farr, n)!=0 )
         error("Error occurred while updating %s at %s:%"PRId64"\n", args->str.s,bcf_seqname(args->in_hdr,rec),(int64_t) rec->pos+1);
@@ -999,11 +1074,127 @@ static void process_vaf_vaf1(bcf1_t *rec)
     if ( args->tags & SET_VAF1 ) process_vaf(rec, SET_VAF1);
 }
 
+static void cache_ref(bcf1_t *rec, hts_pos_t beg, hts_pos_t end)
+{
+    const char *chr = bcf_seqname(args->in_hdr,rec);
+    if ( rec->rid != args->ref_rid )
+    {
+        args->ref_len = faidx_seq_len64(args->fai,chr);
+        if ( args->ref_len<1 ) error("Reference sequence not found or empty: %s\n",chr);
+        free(args->ref_seq);
+        args->ref_seq = NULL;
+        args->ref_rid = rec->rid;
+    }
+    if ( rec->pos<0 || rec->pos>=args->ref_len ) error("Position outside the reference sequence: %s:%"PRIhts_pos"\n", chr,rec->pos+1);
+    if ( beg<0 ) beg = 0;
+    if ( end>=args->ref_len ) end = args->ref_len - 1;
+    if ( args->ref_seq && beg>=args->ref_beg && end<=args->ref_end ) return;
+
+    hts_pos_t fetch_end;
+    if ( end-beg+1 > REF_CACHE_SIZE ) fetch_end = end;
+    else if ( args->ref_len-beg > REF_CACHE_SIZE ) fetch_end = beg + REF_CACHE_SIZE - 1;
+    else fetch_end = args->ref_len - 1;
+
+    hts_pos_t len = 0;
+    free(args->ref_seq);
+    args->ref_seq = faidx_fetch_seq64(args->fai,chr,beg,fetch_end,&len);
+    if ( !args->ref_seq || len!=fetch_end-beg+1 ) error("Could not fetch reference sequence " "%s:%"PRIhts_pos"-%"PRIhts_pos"\n", chr,beg+1,fetch_end+1);
+    args->ref_beg = beg;
+    args->ref_end = beg + len - 1;
+}
+static inline char cached_ref_base(hts_pos_t pos)
+{
+    if ( pos<0 || pos>=args->ref_len ) return 'N';
+    return toupper_c(args->ref_seq[pos-args->ref_beg]);
+}
+static inline int is_cpg(char a, char b)
+{
+    return a=='C' && b=='G';
+}
+#define CPG_CREATED   1
+#define CPG_DESTROYED 2
+static int cpg_change(bcf1_t *rec, int ial, char prv, char ref, char nxt)
+{
+    const char *vref = rec->d.allele[0];
+    const char *valt = rec->d.allele[ial];
+
+    // Only evaluate single-nucleotide alleles. Treat ALT=. as unchanged.
+    if ( !vref[0] || vref[1] || !valt[0] || valt[1] ) return -1;
+    if ( toupper_c(vref[0])!=ref ) return -1;
+
+    char alt = valt[0]=='.' ? ref : toupper_c(valt[0]);
+    if ( !strchr("ACGT",ref) || !strchr("ACGT",alt) ) return -1;
+
+    int ref_left  = is_cpg(prv,ref);
+    int ref_right = is_cpg(ref,nxt);
+    int alt_left  = is_cpg(prv,alt);
+    int alt_right = is_cpg(alt,nxt);
+
+    int change = 0;
+    if ( (ref_left && !alt_left) || (ref_right && !alt_right) ) change |= CPG_DESTROYED;
+    if ( (!ref_left && alt_left) || (!ref_right && alt_right) ) change |= CPG_CREATED;
+    return change;
+}
+static void process_context(bcf1_t *rec)
+{
+    if ( !(args->tags & (SET_CTX|SET_CPG)) ) return;
+
+    int half  = (args->tags & SET_CTX) ? args->ctx_len/2 : 0;
+    int flank = (args->tags & SET_CPG) && half<1 ? 1 : half;
+
+    cache_ref(rec,rec->pos-flank,rec->pos+flank);
+
+    if ( args->tags & SET_CTX )
+    {
+        int i;
+        args->str.l = 0;
+
+        for (i=0; i<args->ctx_len; i++) kputc(cached_ref_base(rec->pos-half+i),&args->str);
+        if ( bcf_update_info_string(args->out_hdr,rec, "CTX",args->str.s)!=0 )
+            error("Error occurred while updating INFO/CTX at " "%s:%"PRId64"\n", bcf_seqname(args->in_hdr,rec), (int64_t)rec->pos+1);
+    }
+
+    if ( args->tags & SET_CPG )
+    {
+        int i, change = 0, valid;
+        char prv = cached_ref_base(rec->pos-1);
+        char ref = cached_ref_base(rec->pos);
+        char nxt = cached_ref_base(rec->pos+1);
+
+        valid = cpg_change(rec,0,prv,ref,nxt) >= 0; // calling with REF also validates REF and its agreement with FASTA
+        for (i=1; valid && i<rec->n_allele; i++)
+        {
+            int tmp = cpg_change(rec,i,prv,ref,nxt);
+            if ( tmp < 0 ) valid = 0;
+            else change |= tmp;
+        }
+
+        char value[2] = {0,0};
+        if ( valid )
+        {
+            if ( change == (CPG_CREATED|CPG_DESTROYED) ) value[0] = 'B';
+            else if ( change & CPG_CREATED ) value[0] = 'C';
+            else if ( change & CPG_DESTROYED ) value[0] = 'D';
+            else if ( is_cpg(prv,ref) || is_cpg(ref,nxt) ) value[0] = 'N';
+        }
+
+        int ret;
+        if ( value[0] )
+            ret = bcf_update_info_string(args->out_hdr,rec,"CpG",value);
+        else
+            ret = bcf_update_info(args->out_hdr,rec,"CpG", NULL,0,BCF_HT_STR);
+        if ( ret != 0 )
+            error("Error occurred while updating INFO/CpG at %s:%"PRIhts_pos"\n", bcf_seqname(args->in_hdr,rec),rec->pos+1);
+    }
+}
+
 bcf1_t *process(bcf1_t *rec)
 {
     int i,j;
 
     bcf_unpack(rec, args->unpack);
+    process_context(rec);
+
     for (i=0; i<args->npop; i++)
         for (j=0; j<args->pop[i].nftf; j++)
             args->pop[i].ftf[j].func(args, rec, &args->pop[i], &args->pop[i].ftf[j]);
@@ -1053,13 +1244,15 @@ void destroy(void)
         free(args->pop[i].counts);
         ftf_destroy(&args->pop[i]);
     }
-    kbs_destroy(args->bset);
+    free(args->called_alleles);
     free(args->str.s);
     free(args->pop);
     free(args->smpl2pop);
     free(args->iarr);
     free(args->farr);
     free(args->hwe_probs);
+    if ( args->fai ) fai_destroy(args->fai);
+    free(args->ref_seq);
     free(args);
 }
 

@@ -1,6 +1,6 @@
 /*  vcfconvert.c -- convert between VCF/BCF and related formats.
 
-    Copyright (C) 2013-2023 Genome Research Ltd.
+    Copyright (C) 2013-2026 Genome Research Ltd.
 
     Author: Petr Danecek <pd3@sanger.ac.uk>
 
@@ -44,6 +44,7 @@ THE SOFTWARE.  */
 #include "filter.h"
 #include "convert.h"
 #include "tsv2vcf.h"
+#include "vcfbuf.h"
 
 // Logic of the filters: include or exclude sites which match the filters?
 #define FLT_INCLUDE 1
@@ -52,6 +53,7 @@ THE SOFTWARE.  */
 typedef struct _args_t args_t;
 struct _args_t
 {
+    vcfbuf_t *vcfbuf;
     faidx_t *ref;
     filter_t *filter;
     char *filter_str;
@@ -64,7 +66,8 @@ struct _args_t
         int total, skipped, hom_rr, het_ra, hom_aa, het_aa, missing, written;
     } n;
     kstring_t str;
-    int32_t *gts;
+    int32_t *gts, *itmp;
+    int nitmp;
     float *flt;
     int rev_als, output_vcf_ids, hap2dip, gen_3N6;
     int nsamples, *samples, sample_is_file, targets_is_file, regions_is_file, output_type;
@@ -111,9 +114,6 @@ static void open_vcf(args_t *args, const char *format_str)
 
     args->header = args->files->readers[0].header;
 
-    if ( args->filter_str )
-        args->filter = filter_init(args->header, args->filter_str);
-
     int i, nsamples = 0, *samples = NULL;
     if ( args->sample_list && strcmp("-",args->sample_list) )
     {
@@ -142,6 +142,8 @@ static void open_vcf(args_t *args, const char *format_str)
             free(smpls);
         }
     }
+    if ( args->filter_str )
+        args->filter = filter_init(args->header, args->filter_str);
     if ( format_str ) args->convert = convert_init(args->header, samples, nsamples, format_str);
     free(samples);
 }
@@ -201,8 +203,8 @@ static int _set_chrom_pos_ref_alt(tsv_t *tsv, bcf1_t *rec, void *usr)
     if ( *se!='_' ) return -1;
     kputsn(ss,se-ss,&args->str);
     ss = ++se;
-    while ( se < tsv->se && *se!='_' && isspace(*tsv->se) ) se++;
-    if ( se < tsv->se && *se!='_' && isspace(*tsv->se) ) return -1;
+    while ( se < tsv->se && *se!='_' && !isspace_c(*se) ) se++;
+    if ( se < tsv->se && *se!='_' && !isspace_c(*se) ) return -1;
     kputc(',',&args->str);
     kputsn(ss,se-ss,&args->str);
 
@@ -275,9 +277,9 @@ static int tsv_setter_verify_ref_alt(tsv_t *tsv, bcf1_t *rec, void *usr)
         args->rev_als = 1;
     }
     *tsv->se = tmp;
-    while ( *tsv->se && isspace(*tsv->se) ) tsv->se++;
+    while ( *tsv->se && isspace_c(*tsv->se) ) tsv->se++;
     tsv->ss = tsv->se;
-    while ( *tsv->se && !isspace(*tsv->se) ) tsv->se++;
+    while ( *tsv->se && !isspace_c(*tsv->se) ) tsv->se++;
     tmp = *tsv->se; *tsv->se = 0;
     if ( !args->rev_als && strcmp(tsv->ss,rec->d.allele[1]) ) { *tsv->se = tmp; error("REF/ALT mismatch: [%s][%s]\n", tsv->ss,rec->d.allele[1]); }
     else if ( args->rev_als && strcmp(tsv->ss,rec->d.allele[0]) ) { *tsv->se = tmp; error("REF/ALT mismatch: [%s][%s]\n", tsv->ss,rec->d.allele[0]); }
@@ -436,7 +438,7 @@ static void gensample_to_vcf(args_t *args)
     // of the columns (CHROM:POS_REF_ALT comes first or second)
     args->str.l = 0;
     char *sb = line.s, *se = line.s;
-    while ( *se && !isspace(*se) ) se++;
+    while ( *se && !isspace_c(*se) ) se++;
     if ( !*se ) error("Could not determine CHROM in %s: %s\n", gen_fname,line.s);
     if ( args->gen_3N6 )    // first column, just CHROM
         kputsn(sb, se-sb, &args->str);
@@ -445,7 +447,7 @@ static void gensample_to_vcf(args_t *args)
         char *sc = strchr(sb,':');
         if ( !sc || sc > se )
         {
-            while ( *se && !isspace(*se) ) se++;
+            while ( *se && !isspace_c(*se) ) se++;
             if ( !*se ) error("Could not determine CHROM in %s: %s\n", gen_fname,line.s);
             sb = ++se;
             sc = strchr(sb,':');
@@ -482,7 +484,7 @@ static void gensample_to_vcf(args_t *args)
     if ( !samples ) error("Could not read %s\n", sample_fname);
     for (i=2; i<nsamples; i++)
     {
-        se = samples[i]; while ( *se && !isspace(*se) ) se++;
+        se = samples[i]; while ( *se && !isspace_c(*se) ) se++;
         *se = 0;
         bcf_hdr_add_sample(args->header,samples[i]);
     }
@@ -627,7 +629,7 @@ static void haplegendsample_to_vcf(args_t *args)
     // returned from hts_readlist (i=1, and not i=0)
     for (i=1; i<nrows; i++)
     {
-        se = samples[i]; while ( *se && !isspace(*se) ) se++;
+        se = samples[i]; while ( *se && !isspace_c(*se) ) se++;
         *se = 0;
         bcf_hdr_add_sample(args->header,samples[i]);
     }
@@ -736,13 +738,13 @@ static void hapsample_to_vcf(args_t *args)
     // Find out the chromosome name, it can be either in the first or second column
     args->str.l = 0;
     char *sb = line.s, *se = line.s;
-    while ( *se && !isspace(*se) ) se++;
+    while ( *se && !isspace_c(*se) ) se++;
     if ( !*se ) error("Could not determine CHROM in %s: %s\n", hap_fname,line.s);
     if ( !args->output_vcf_ids )
     {
         // first column should be just CHROM, but the second must be CHROM:POS_REF_ALT, use that
         sb = ++se;
-        while ( *se && !isspace(*se) ) se++;
+        while ( *se && !isspace_c(*se) ) se++;
         if ( !*se ) error("Could not determine CHROM in %s: %s\n", hap_fname,line.s);
         if ( !strchr(sb,':') )
             error("Could not determine CHROM in the second column of %s: %s\n", hap_fname,line.s);
@@ -781,7 +783,7 @@ static void hapsample_to_vcf(args_t *args)
     if ( !samples ) error("Could not read %s\n", sample_fname);
     for (i=2; i<nsamples; i++)
     {
-        se = samples[i]; while ( *se && !isspace(*se) ) se++;
+        se = samples[i]; while ( *se && !isspace_c(*se) ) se++;
         *se = 0;
         bcf_hdr_add_sample(args->header,samples[i]);
     }
@@ -847,13 +849,13 @@ char *init_sample2sex(bcf_hdr_t *hdr, char *sex_fname)
     if ( !lines ) error("Could not read %s\n", sex_fname);
     for (i=0; i<nlines; i++)
     {
-        char *se = lines[i]; while ( *se && !isspace(*se) ) se++;
+        char *se = lines[i]; while ( *se && !isspace_c(*se) ) se++;
         char tmp = *se;
         *se = 0;
         int id = bcf_hdr_id2int(hdr, BCF_DT_SAMPLE, lines[i]);
         *se = tmp;
         if ( id<0 ) continue;
-        while ( *se && isspace(*se) ) se++;
+        while ( *se && isspace_c(*se) ) se++;
         if ( *se=='M' ) sample2sex[id] = '1';
         else if ( *se=='F' ) sample2sex[id] = '2';
         else error("Could not parse %s: %s\n", sex_fname,lines[i]);
@@ -917,7 +919,7 @@ static void vcf_to_gensample(args_t *args)
     free(files);
 
     if ( gen_fname && (strlen(gen_fname)<3 || strcasecmp(".gz",gen_fname+strlen(gen_fname)-3)) ) gen_compressed = 0;
-    if ( sample_fname && strlen(sample_fname)>3 && strcasecmp(".gz",sample_fname+strlen(sample_fname)-3)==0 ) sample_compressed = 0;
+    if ( sample_fname && strlen(sample_fname)>3 && strcasecmp(".gz",sample_fname+strlen(sample_fname)-3)==0 ) sample_compressed = 1;
 
     if (gen_fname) fprintf(stderr, "Gen file: %s\n", gen_fname);
     if (sample_fname) fprintf(stderr, "Sample file: %s\n", sample_fname);
@@ -991,6 +993,7 @@ static void vcf_to_gensample(args_t *args)
             nok++;
         }
     }
+    if ( args->files->errnum ) error("Error: %s\n", bcf_sr_strerror(args->files->errnum));
     fprintf(stderr, "%d records written, %d skipped: %d/%d/%d/%d no-ALT/non-biallelic/filtered/duplicated\n",
         nok, no_alt+non_biallelic+filtered+ndup, no_alt, non_biallelic, filtered, ndup);
 
@@ -1041,7 +1044,7 @@ static void vcf_to_haplegendsample(args_t *args)
 
     if ( hap_fname && (strlen(hap_fname)<3 || strcasecmp(".gz",hap_fname+strlen(hap_fname)-3)) ) hap_compressed = 0;
     if ( legend_fname && (strlen(legend_fname)<3 || strcasecmp(".gz",legend_fname+strlen(legend_fname)-3)) ) legend_compressed = 0;
-    if ( sample_fname && strlen(sample_fname)>3 && strcasecmp(".gz",sample_fname+strlen(sample_fname)-3)==0 ) sample_compressed = 0;
+    if ( sample_fname && strlen(sample_fname)>3 && strcasecmp(".gz",sample_fname+strlen(sample_fname)-3)==0 ) sample_compressed = 1;
 
     if (hap_fname) fprintf(stderr, "Hap file: %s\n", hap_fname);
     if (legend_fname) fprintf(stderr, "Legend file: %s\n", legend_fname);
@@ -1077,7 +1080,7 @@ static void vcf_to_haplegendsample(args_t *args)
 
     // open haps and legend outputs
     BGZF *hout = hap_fname ? bgzf_open(hap_fname, hap_compressed ? "wg" : "wu") : NULL;
-    if ( hap_compressed && args->n_threads ) bgzf_thread_pool(hout, args->files->p->pool, args->files->p->qsize);
+    if ( hout && hap_compressed && args->n_threads ) bgzf_thread_pool(hout, args->files->p->pool, args->files->p->qsize);
     BGZF *lout = legend_fname ? bgzf_open(legend_fname, legend_compressed ? "wg" : "wu") : NULL;
     if (legend_fname) {
         str.l = 0;
@@ -1129,6 +1132,7 @@ static void vcf_to_haplegendsample(args_t *args)
         }
         nok++;
     }
+    if ( args->files->errnum ) error("Error: %s\n", bcf_sr_strerror(args->files->errnum));
     fprintf(stderr, "%d records written, %d skipped: %d/%d/%d no-ALT/non-biallelic/filtered\n", nok,no_alt+non_biallelic+filtered, no_alt, non_biallelic, filtered);
     if ( str.m ) free(str.s);
     if ( hout && bgzf_close(hout)!=0 ) error("Error closing %s: %s\n", hap_fname, strerror(errno));
@@ -1189,7 +1193,7 @@ static void vcf_to_hapsample(args_t *args)
     free(files);
 
     if ( hap_fname && (strlen(hap_fname)<3 || strcasecmp(".gz",hap_fname+strlen(hap_fname)-3)) ) hap_compressed = 0;
-    if ( sample_fname && strlen(sample_fname)>3 && strcasecmp(".gz",sample_fname+strlen(sample_fname)-3)==0 ) sample_compressed = 0;
+    if ( sample_fname && strlen(sample_fname)>3 && strcasecmp(".gz",sample_fname+strlen(sample_fname)-3)==0 ) sample_compressed = 1;
 
     if (hap_fname) fprintf(stderr, "Hap file: %s\n", hap_fname);
     if (sample_fname) fprintf(stderr, "Sample file: %s\n", sample_fname);
@@ -1227,7 +1231,7 @@ static void vcf_to_hapsample(args_t *args)
 
     // open haps output
     BGZF *hout = hap_fname ? bgzf_open(hap_fname, hap_compressed ? "wg" : "wu") : NULL;
-    if ( hap_compressed && args->n_threads ) bgzf_thread_pool(hout, args->files->p->pool, args->files->p->qsize);
+    if ( hout && hap_compressed && args->n_threads ) bgzf_thread_pool(hout, args->files->p->pool, args->files->p->qsize);
 
     int no_alt = 0, non_biallelic = 0, filtered = 0, nok = 0;
     while ( bcf_sr_next_line(args->files) )
@@ -1261,6 +1265,7 @@ static void vcf_to_hapsample(args_t *args)
         }
         nok++;
     }
+    if ( args->files->errnum ) error("Error: %s\n", bcf_sr_strerror(args->files->errnum));
     fprintf(stderr, "%d records written, %d skipped: %d/%d/%d no-ALT/non-biallelic/filtered\n", nok, no_alt+non_biallelic+filtered, no_alt, non_biallelic, filtered);
     if ( str.m ) free(str.s);
     if ( hout && bgzf_close(hout)!=0 ) error("Error closing %s: %s\n", hap_fname, strerror(errno));
@@ -1300,8 +1305,8 @@ static inline int tsv_setter_aa1(args_t *args, char *ss, char *se, int alleles[]
     if ( ss[0]=='I' ) return -2;    // skip insertions/deletions for now
     if ( ss[0]=='D' ) return -2;
 
-    int a0 = acgt_to_5(toupper(ss[0]));
-    int a1 = ss[1] ? acgt_to_5(toupper(ss[1])) : a0;
+    int a0 = acgt_to_5(toupper_c(ss[0]));
+    int a1 = ss[1] ? acgt_to_5(toupper_c(ss[1])) : a0;
     if ( alleles[a0]<0 ) alleles[a0] = (*nals)++;
     if ( alleles[a1]<0 ) alleles[a1] = (*nals)++;
 
@@ -1325,7 +1330,7 @@ static int tsv_setter_aa(tsv_t *tsv, bcf1_t *rec, void *usr)
     if ( !ref ) error("faidx_fetch_seq failed at %s:%"PRId64"\n", bcf_hdr_id2name(args->header,rec->rid),(int64_t) rec->pos+1);
 
     int nals = 1, alleles[5] = { -1, -1, -1, -1, -1 };    // a,c,g,t,n
-    ref[0] = toupper(ref[0]);
+    ref[0] = toupper_c(ref[0]);
     int iref = acgt_to_5(ref[0]);
     alleles[iref] = 0;
 
@@ -1496,6 +1501,7 @@ static void vcf_to_vcf(args_t *args)
         }
         if ( bcf_write(out_fh,hdr,line)!=0 ) error("[%s] Error: cannot write to %s\n", __func__,args->outfname);
     }
+    if ( args->files->errnum ) error("Error: %s\n", bcf_sr_strerror(args->files->errnum));
     if ( args->write_index )
     {
         if ( bcf_idx_save(out_fh)<0 )
@@ -1508,6 +1514,50 @@ static void vcf_to_vcf(args_t *args)
     if ( hts_close(out_fh)!=0 ) error("[%s] Error: close failed .. %s\n", __func__,args->outfname);
 }
 
+static bcf1_t *gvcf_next_line(args_t *args, int *end1)
+{
+    *end1 = 0;
+    while ( vcfbuf_nsites(args->vcfbuf)!=2 && bcf_sr_next_line(args->files) )
+    {
+        bcf1_t *rec = bcf_sr_get_line(args->files,0);
+        args->files->readers[0].buffer[0] = vcfbuf_push(args->vcfbuf, rec);
+    }
+    bcf1_t *rec = vcfbuf_flush(args->vcfbuf, 0);
+    if ( !rec ) return NULL;
+
+    // is it a gVCF record?
+    // - ALT must be one of ., <*>, <X>, <NON_REF>
+    // - INFO/END must be present
+    int i, gallele = -1;
+    if ( rec->n_allele==1 ) gallele = 0; // illumina/bcftools-call gvcf (if INFO/END present)
+    else if ( rec->d.allele[1][0]=='<' )
+    {
+        for (i=1; i<rec->n_allele; i++)
+        {
+            if ( rec->d.allele[i][1]=='*' && rec->d.allele[i][2]=='>' && rec->d.allele[i][3]=='\0' ) { gallele = i; break; } // mpileup/spec compliant gVCF
+            if ( rec->d.allele[i][1]=='X' && rec->d.allele[i][2]=='>' && rec->d.allele[i][3]=='\0' ) { gallele = i; break; } // old mpileup gVCF
+            if ( strcmp(rec->d.allele[i],"<NON_REF>")==0 ) { gallele = i; break; }               // GATK gVCF
+        }
+    }
+    if ( gallele<0 ) return rec;
+
+    int nend = bcf_get_info_int32(args->header,rec,"END",&args->itmp,&args->nitmp);
+    if ( nend!=1 ) return rec;
+    *end1 = args->itmp[0];
+
+    bcf1_t *peek = vcfbuf_peek(args->vcfbuf, 0);
+    if ( peek && rec->rid==peek->rid && (*end1)-1>=peek->pos )
+    {
+        static int warned = 0;
+        if ( !warned )
+        {
+            hts_log_warning("Malformed gVCF: INFO/END at %s:%"PRIhts_pos" overlaps the next record",bcf_seqname(args->header,rec),rec->pos+1);
+            warned = 1;
+        }
+        *end1 = rec->pos < peek->pos ? peek->pos : 0;
+    }
+    return rec;
+}
 static void gvcf_to_vcf(args_t *args)
 {
     if ( !args->ref_fname ) error("--gvcf2vcf requires the --fasta-ref option\n");
@@ -1525,15 +1575,16 @@ static void gvcf_to_vcf(args_t *args)
     bcf_hdr_t *hdr = bcf_sr_get_header(args->files,0);
     if (args->record_cmd_line) bcf_hdr_append_version(hdr, args->argc, args->argv, "bcftools_convert");
     if ( bcf_hdr_write(out_fh,hdr)!=0 ) error("[%s] Error: cannot write to %s\n", __func__,args->outfname);
-    if ( init_index2(out_fh,hdr,args->outfname,&args->index_fn,
-                     args->write_index)<0 )
+    if ( init_index2(out_fh,hdr,args->outfname,&args->index_fn,args->write_index)<0 )
         error("Error: failed to initialise index for %s\n",args->outfname);
 
-    int32_t *itmp = NULL, nitmp = 0;
+    args->vcfbuf = vcfbuf_init(hdr, 0);
+    vcfbuf_set(args->vcfbuf,VCFBUF_DUMMY,1);
 
-    while ( bcf_sr_next_line(args->files) )
+    int end1 = 0;
+    bcf1_t *line;
+    while ( (line=gvcf_next_line(args, &end1)) )
     {
-        bcf1_t *line = bcf_sr_get_line(args->files,0);
         if ( args->filter )
         {
             int pass = filter_test(args->filter, line, NULL);
@@ -1545,49 +1596,27 @@ static void gvcf_to_vcf(args_t *args)
             }
         }
 
-        // check if alleles compatible with being a gVCF record
-        // ALT must be one of ., <*>, <X>, <NON_REF>
-        // check for INFO/END is below
-        int i, gallele = -1;
-        if (line->n_allele==1)
-            gallele = 0; // illumina/bcftools-call gvcf (if INFO/END present)
-        else if ( line->d.allele[1][0]=='<' )
-        {
-            for (i=1; i<line->n_allele; i++)
-            {
-                if ( line->d.allele[i][1]=='*' && line->d.allele[i][2]=='>' && line->d.allele[i][3]=='\0' ) { gallele = i; break; } // mpileup/spec compliant gVCF
-                if ( line->d.allele[i][1]=='X' && line->d.allele[i][2]=='>' && line->d.allele[i][3]=='\0' ) { gallele = i; break; } // old mpileup gVCF
-                if ( strcmp(line->d.allele[i],"<NON_REF>")==0 ) { gallele = i; break; }               // GATK gVCF
-            }
-        }
-
-        // no gVCF compatible alleles
-        if (gallele<0)
+        if ( !end1 )
         {
             if ( bcf_write(out_fh,hdr,line)!=0 ) error("[%s] Error: cannot write to %s\n", __func__,args->outfname);
             continue;
         }
 
-        int nend = bcf_get_info_int32(hdr,line,"END",&itmp,&nitmp);
-        if ( nend!=1 )
-        {
-            // No INFO/END => not gVCF record
-            if ( bcf_write(out_fh,hdr,line)!=0 ) error("[%s] Error: cannot write to %s\n", __func__,args->outfname);
-            continue;
-        }
         bcf_update_info_int32(hdr,line,"END",NULL,0);
         int pos, len;
-        for (pos=line->pos; pos<itmp[0]; pos++)
+        for (pos=line->pos; pos<end1; pos++)
         {
             line->pos = pos;
             char *ref = faidx_fetch_seq(args->ref, (char*)bcf_hdr_id2name(hdr,line->rid), line->pos, line->pos, &len);
             if ( !ref ) error("faidx_fetch_seq failed at %s:%"PRId64"\n", bcf_hdr_id2name(hdr,line->rid),(int64_t) line->pos+1);
             strncpy(line->d.allele[0],ref,len);
+            bcf_update_alleles(hdr,line,(const char**)line->d.allele,line->n_allele);
             if ( bcf_write(out_fh,hdr,line)!=0 ) error("[%s] Error: cannot write to %s\n", __func__,args->outfname);
             free(ref);
         }
     }
-    free(itmp);
+    if ( args->files->errnum ) error("Error: %s\n", bcf_sr_strerror(args->files->errnum));
+    free(args->itmp);
     if ( args->write_index )
     {
         if ( bcf_idx_save(out_fh)<0 )
@@ -1598,6 +1627,7 @@ static void gvcf_to_vcf(args_t *args)
         free(args->index_fn);
     }
     if ( hts_close(out_fh)!=0 ) error("[%s] Error: close failed .. %s\n", __func__,args->outfname);
+    vcfbuf_destroy(args->vcfbuf);
 }
 
 static void usage(void)
@@ -1620,11 +1650,12 @@ static void usage(void)
     fprintf(stderr, "   -T, --targets-file FILE        Similar to -R but streams rather than index-jumps\n");
     fprintf(stderr, "       --targets-overlap 0|1|2    Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0]\n");
     fprintf(stderr, "\n");
-    fprintf(stderr, "VCF output options:\n");
+    fprintf(stderr, "General options:\n");
     fprintf(stderr, "       --no-version               Do not append version and command line to the header\n");
     fprintf(stderr, "   -o, --output FILE              Output file name [stdout]\n");
     fprintf(stderr, "   -O, --output-type u|b|v|z[0-9] u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v]\n");
     fprintf(stderr, "       --threads INT              Use multithreading with INT worker threads [0]\n");
+    fprintf(stderr, "   -v, --verbosity INT            Verbosity level\n");
     fprintf(stderr, "   -W, --write-index[=FMT]        Automatically index the output files [off]\n");
     fprintf(stderr, "\n");
     fprintf(stderr, "GEN/SAMPLE conversion (input/output from IMPUTE2):\n");
@@ -1719,12 +1750,16 @@ int main_vcfconvert(int argc, char *argv[])
         {"fasta-ref",required_argument,NULL,'f'},
         {"no-version",no_argument,NULL,10},
         {"keep-duplicates",no_argument,NULL,12},
+        {"verbosity",required_argument,NULL,'v'},
         {"write-index",optional_argument,NULL,'W'},
         {NULL,0,NULL,0}
     };
     char *tmp;
-    while ((c = getopt_long(argc, argv, "?h:r:R:s:S:t:T:i:e:g:G:o:O:c:f:H:W::",loptions,NULL)) >= 0) {
+    while ((c = getopt_long(argc, argv, "?h:r:R:s:S:t:T:i:e:g:G:o:O:c:f:H:W::v:",loptions,NULL)) >= 0) {
         switch (c) {
+            case 'v':
+                if ( apply_verbosity(optarg) < 0 ) error("Could not parse argument: --verbosity %s\n", optarg);
+                break;
             case 'e':
                 if ( args->filter_str ) error("Error: only one -i or -e expression can be given, and they cannot be combined\n");
                 args->filter_str = optarg; args->filter_logic |= FLT_EXCLUDE; break;

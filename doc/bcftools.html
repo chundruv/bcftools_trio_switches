@@ -50,7 +50,7 @@ commands can thus be  combined  with  Unix pipes.</p>
 <div class="sect2">
 <h3 id="_version">VERSION</h3>
 <div class="paragraph">
-<p>This manual page was last updated <strong>2024-04-15</strong> and refers to bcftools git version <strong>1.20</strong>.</p>
+<p>This manual page was last updated <strong>2026-10-27</strong> and refers to bcftools git version <strong>1.25</strong>.</p>
 </div>
 </div>
 <div class="sect2">
@@ -178,10 +178,13 @@ list of available options, run <strong>bcftools</strong> <em>COMMAND</em> withou
 <div class="ulist">
 <ul>
 <li>
-<p><strong><a href="#gff2gff">gff2gff</a></strong>  .. converts a GFF file to the format required by <strong><a href="#csq">csq</a></strong></p>
+<p><strong><a href="#gff2gff">gff2gff</a></strong>  .. converts a GFF file to the format required by <strong><a href="#csq">bcftools csq</a></strong></p>
 </li>
 <li>
-<p><strong><a href="#plot-vcfstats">plot-vcfstats</a></strong>  .. plots the output of <strong><a href="#stats">stats</a></strong></p>
+<p><strong><a href="#plot-vcfstats">plot-vcfstats</a></strong>  .. plots the output of <strong><a href="#stats">bcftools stats</a></strong></p>
+</li>
+<li>
+<p><strong><a href="#roh-viz">roh-viz</a></strong> .. creates HTML/JavaScript visualization of <strong><a href="#roh">bcftools roh</a></strong></p>
 </li>
 </ul>
 </div>
@@ -247,8 +250,7 @@ first indel record will be considered and appear on output.</p>
 </dd>
 <dt class="hdlist1"><em>id</em></dt>
 <dd>
-<p>only records with identical ID column are compatible.
-Supported by <strong><a href="#merge">bcftools merge</a></strong> only.</p>
+<p>only records with identical ID column are compatible.</p>
 </dd>
 </dl>
 </div>
@@ -426,6 +428,11 @@ Such a file can be easily created from a VCF using:</p>
 <p>Use multithreading with <em>INT</em> worker threads. The option is currently used only for the compression of the
 output stream, only when <em>--output-type</em> is <em>b</em> or <em>z</em>. Default: 0.</p>
 </dd>
+<dt class="hdlist1"><strong>-v, --verbosity</strong> <em>INT</em></dt>
+<dd>
+<p>Verbosity level. Values bigger than 3 are passed to the underlying HTSlib library so that network issues
+and other problems occurring at the library level can be investigated.</p>
+</dd>
 <dt class="hdlist1"><strong>-W</strong>[<em>FMT</em>]<strong>, -W</strong>[=<em>FMT</em>]<strong>, --write-index</strong>[=<em>FMT</em>]</dt>
 <dd>
 <p>Automatically index the output files. <em>FMT</em> is optional and can be
@@ -488,14 +495,17 @@ See also <strong>-c, --columns</strong> and <strong>-h, --header-lines</strong>.
 <dt class="hdlist1"><strong>-c, --columns</strong> <em>list</em></dt>
 <dd>
 <p>Comma-separated list of columns or tags to carry over from the annotation file
-(see also <strong>-a, --annotations</strong>). If the annotation file is not a VCF/BCF,
+(see also <strong>-a, --annotations</strong>).
+&#160;<br>
+&#160;<br>
+<strong>If the annotation file is not a VCF/BCF</strong>,
 <em>list</em> describes the columns of the annotation file and must include CHROM,
-POS (or, alternatively, FROM and TO), and optionally REF and ALT. Unused
+POS (or, alternatively, FROM,TO or BEG,END), and optionally REF and ALT. Unused
 columns which should be ignored can be indicated by "-".
 &#160;<br>
 &#160;<br>
-If the annotation file is a VCF/BCF, only the edited columns/tags must be present and their
-order does not matter. The columns ID, QUAL, FILTER, INFO and FORMAT
+<strong>If the annotation file is a VCF/BCF</strong>, only the edited columns/tags must be present
+(i.e. leave out CHROM, POS, REF, ALT) and their order does not matter. The columns ID, QUAL, FILTER, INFO and FORMAT
 can be edited, where INFO tags can be written both as "INFO/TAG" or simply "TAG",
 and FORMAT tags can be written as "FORMAT/TAG" or "FMT/TAG".
 The imported VCF annotations can be renamed as "DST_TAG:=SRC_TAG" or "FMT/DST_TAG:=FMT/SRC_TAG".
@@ -514,16 +524,50 @@ exist in the target file; existing tags will not be overwritten.
 To append to existing values (rather than replacing or leaving untouched), use "=TAG"
 (instead of "TAG" or "+TAG").
 To replace only existing values without modifying missing annotations, use "-TAG".
+As a special case of this, if position needs to be replaced, mark the column with the new coordinate as "-POS".
+(Note that in previous releases this used to be "~POS", now deprecated.)
+&#160;<br>
+&#160;<br>
 To match the record also by ID or INFO/END, in addition to REF and ALT, use "~ID" or "~INFO/END".
-If position needs to be replaced, mark the column with the new position as "~POS".
+Note that this works only for ID and POS, for other fields see the description of <strong>-i</strong> below.
 &#160;<br>
 &#160;<br>
 If the annotation file is not a VCF/BCF, all new annotations must be
 defined via <strong>-h, --header-lines</strong>.
 &#160;<br>
 &#160;<br>
-See also the <strong>-l, --merge-logic</strong> option.</p>
+See also the <strong>-l, --merge-logic</strong> option.
+&#160;<br>
+&#160;<br>
+<strong>Summary of <code>-c, --columns</code>:</strong></p>
 </dd>
+</dl>
+</div>
+<div class="listingblock">
+<div class="content">
+<pre>    CHROM,POS,TAG       .. match by chromosome and position, transfer annotation from TAG
+    CHROM,POS,-,TAG     .. same as above, but ignore the third column of the annotation file
+    CHROM,BEG,END,TAG   .. match by region (BEG,END are synonymous to FROM,TO)
+    CHROM,POS,REF,ALT   .. match by CHROM, POS, REF and ALT
+
+    DST_TAG:=SRC_TAG    .. transfer the SRC_TAG using the new name DST_TAG
+    INFO                .. transfer all INFO annotations
+    ^INFO/TAG           .. transfer all INFO annotations except "TAG"
+
+    TAG       .. add or overwrite existing target value if source is not "." and skip otherwise
+    +TAG      .. add or overwrite existing target value only if it is "."
+    .TAG      .. add or overwrite existing target value even if source is "."
+    .+TAG     .. add new but never overwrite existing tag, regardless of its value; can transfer "." if target does not exist
+    -TAG      .. overwrite existing value, never add new if target does not exist
+    =TAG      .. do not overwrite but append value to existing tags
+
+    ~FIELD    .. use this column to match lines with -i/-e expression (see the description of -i below)
+    ~ID       .. in addition to CHROM,POS,REF,ALT match by also ID
+    ~INFO/END .. in addition to CHROM,POS,REF,ALT match by also INFO/END</pre>
+</div>
+</div>
+<div class="dlist">
+<dl>
 <dt class="hdlist1"><strong>-C, --columns-file</strong> <em>file</em></dt>
 <dd>
 <p>Read the list of columns from a file (normally given via the <strong>-c, --columns</strong> option).
@@ -535,7 +579,7 @@ This is useful when many annotations are added at once.</p>
 <dt class="hdlist1"><strong>-e, --exclude</strong> <em>EXPRESSION</em></dt>
 <dd>
 <p>exclude sites for which <em>EXPRESSION</em> is true. For valid expressions see
-<strong><a href="#expressions">EXPRESSIONS</a></strong>.</p>
+<strong><a href="#expressions">EXPRESSIONS</a></strong> and the extension described in <strong>-i, --include</strong> below.</p>
 </dd>
 <dt class="hdlist1"><strong>--force</strong></dt>
 <dd>
@@ -576,8 +620,27 @@ one can use</p>
 <dt class="hdlist1"><strong>-i, --include</strong> <em>EXPRESSION</em></dt>
 <dd>
 <p>include only sites for which <em>EXPRESSION</em> is true. For valid expressions see
-<strong><a href="#expressions">EXPRESSIONS</a></strong>.</p>
+<strong><a href="#expressions">EXPRESSIONS</a></strong>.
+&#160;<br>
+&#160;<br>
+Additionally, the command <strong>bcftools annotate</strong> supports expressions updated from the annotation
+file dynamically for each record:</p>
 </dd>
+</dl>
+</div>
+<div class="listingblock">
+<div class="content">
+<pre>    # The field 'STR' from the -a file is required to match INFO/TAG in VCF. In the first example
+    # the alleles REF,ALT must match, in the second example they are ignored. The option -k is required
+    # to output also records that are not annotated. The third example shows the same concept with
+    # a numerical expression.
+    bcftools annotate -a annots.tsv.gz -c CHROM,POS,REF,ALT,SCORE,~STR -i'TAG={STR}' -k input.vcf
+    bcftools annotate -a annots.tsv.gz -c CHROM,POS,-,-,SCORE,~STR     -i'TAG={STR}' -k input.vcf
+    bcftools annotate -a annots.tsv.gz -c CHROM,POS,-,-,SCORE,~INT     -i'TAG&gt;{INT}' -k input.vcf</pre>
+</div>
+</div>
+<div class="dlist">
+<dl>
 <dt class="hdlist1"><strong>-k, --keep-sites</strong></dt>
 <dd>
 <p>keep sites which do not pass <strong>-i</strong> and <strong>-e</strong> expressions instead of discarding them</p>
@@ -621,7 +684,7 @@ columns present.</p>
 <dd>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
-<dt class="hdlist1"><strong>--pair-logic</strong> <em>snps</em>|<em>indels</em>|<em>both</em>|<em>all</em>|<em>some</em>|<em>exact</em></dt>
+<dt class="hdlist1"><strong>--pair-logic</strong> <em>snps</em>|<em>indels</em>|<em>both</em>|<em>all</em>|<em>some</em>|<em>exact</em>|<em>id</em></dt>
 <dd>
 <p>Controls how to match records from the annotation file to the target VCF.
 Effective only when <strong>-a</strong> is a VCF or BCF. The option replaces the former
@@ -683,6 +746,10 @@ be used to remove all INFO tags and "FORMAT" to remove all FORMAT tags
 except GT. To remove all INFO tags except "FOO" and "BAR", use
 "^INFO/FOO,INFO/BAR" (and similarly for FORMAT and FILTER).
 "INFO" can be abbreviated to "INF" and "FORMAT" to "FMT".</p>
+</dd>
+<dt class="hdlist1"><strong>-v, --verbosity</strong> <em>INT</em></dt>
+<dd>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
 <dt class="hdlist1"><strong>-W</strong>[<em>FMT</em>]<strong>, -W</strong>[=<em>FMT</em>]<strong>, --write-index</strong>[=<em>FMT</em>]</dt>
 <dd>
@@ -882,11 +949,15 @@ given instead, no HWE assumption is made at all and single-sample calling is per
 in low coverage data this inflates the rate of false positives.) The <strong>-G</strong> option requires the presence of
 per-sample FORMAT/QS or FORMAT/AD tag generated with <strong>bcftools mpileup -a QS</strong> (or <strong>-a AD</strong>).</p>
 </dd>
-<dt class="hdlist1"><strong>-g, --gvcf</strong> <em>INT</em></dt>
+<dt class="hdlist1"><strong>-g, --gvcf</strong> <em>INT</em>[,&#8230;&#8203;]</dt>
 <dd>
-<p>output also gVCF blocks of homozygous REF calls. The parameter <em>INT</em> is the
-minimum per-sample depth required to include a site in the non-variant
-block.</p>
+<p>output gVCF blocks of homozygous REF calls, with depth (DP) ranges
+specified by the list of integers. For example, passing <em>5,15</em> will
+group sites into two types of gVCF blocks, the first with minimum
+per-sample DP from the interval [5,15) and the latter with minimum
+depth 15 or more. In this example, sites with minimum per-sample
+depth less than 5 will be printed as separate records, outside of
+gVCF blocks.</p>
 </dd>
 <dt class="hdlist1"><strong>-i, --insert-missed</strong> <em>INT</em></dt>
 <dd>
@@ -1030,6 +1101,10 @@ generated. If not given, a <strong>matplotlib</strong> script will be created bu
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
 <dt class="hdlist1"><strong>--targets-overlap</strong> <em>0</em>|<em>1</em>|<em>2</em></dt>
+<dd>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
+</dd>
+<dt class="hdlist1"><strong>-v, --verbosity</strong> <em>INT</em></dt>
 <dd>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
@@ -1191,6 +1266,10 @@ is performed and the program throws an error if it is not safe to use the option
 <dd>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
+<dt class="hdlist1"><strong>-v, --verbosity</strong> <em>INT</em></dt>
+<dd>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
+</dd>
 <dt class="hdlist1"><strong>-W</strong>[<em>FMT</em>]<strong>, -W</strong>[=<em>FMT</em>]<strong>, --write-index</strong>[=<em>FMT</em>]</dt>
 <dd>
 <p>Automatically index the output file.  <em>FMT</em> is optional and can be
@@ -1329,6 +1408,10 @@ see <strong><a href="#common_options">Common Options</a></strong></p>
 <dd>
 <p>apply variants of the samples listed in the file. See also the option <strong>-I, --iupac-codes</strong></p>
 </dd>
+<dt class="hdlist1"><strong>-v, --verbosity</strong> <em>INT</em></dt>
+<dd>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
+</dd>
 </dl>
 </div>
 <div class="paragraph">
@@ -1425,7 +1508,7 @@ one of "tbi" or "csi" depending on output file format.</p>
 </div>
 </div>
 <div class="sect3">
-<h4 id="_vcf_output_options">VCF output options:</h4>
+<h4 id="_general_options_2">General options:</h4>
 <div class="dlist">
 <dl>
 <dt class="hdlist1"><strong>--no-version</strong></dt>
@@ -1441,6 +1524,10 @@ one of "tbi" or "csi" depending on output file format.</p>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
 <dt class="hdlist1"><strong>--threads</strong> <em>INT</em></dt>
+<dd>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
+</dd>
+<dt class="hdlist1"><strong>-v, --verbosity</strong> <em>INT</em></dt>
 <dd>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
@@ -1782,9 +1869,29 @@ output VCF and are ignored for the prediction analysis.</p>
 </div>
 <div class="dlist">
 <dl>
-<dt class="hdlist1"><strong>-c, --custom-tag</strong> <em>STRING</em></dt>
+<dt class="hdlist1"><strong>--allow</strong> <em>LIST</em></dt>
 <dd>
-<p>use this custom tag to store consequences rather than the default BCSQ tag</p>
+<p>Run even if these sanity checks fail (case insensitive)</p>
+<div class="dlist">
+<dl>
+<dt class="hdlist1"><em>mif</em>, <em>missing-in-FASTA</em></dt>
+<dd>
+<p>skip records w/o fasta reference</p>
+</dd>
+<dt class="hdlist1"><em>mig</em>, <em>missing-in-GFF</em></dt>
+<dd>
+<p>skip contigs w/o GFF annotations</p>
+</dd>
+<dt class="hdlist1"><em>cds-oop</em>, <em>CDS-out-of-phase</em></dt>
+<dd>
+<p>skip transcripts with phase errors</p>
+</dd>
+<dt class="hdlist1"><em>ref-mm</em>, <em>ref-mismatch</em></dt>
+<dd>
+<p>skip records with REF mismatch in VCF and FASTA</p>
+</dd>
+</dl>
+</div>
 </dd>
 <dt class="hdlist1"><strong>-B, --trim-protein-seq</strong> <em>INT</em></dt>
 <dd>
@@ -1792,6 +1899,14 @@ output VCF and are ignored for the prediction analysis.</p>
 For example, instead of writing the whole modified protein sequence with potentially hundreds of
 aminoacids, with <strong>-B 1</strong> only an abbreviated version such as <em>25E..329&gt;25G..94</em> will be
 written.</p>
+</dd>
+<dt class="hdlist1"><strong>-C, --genetic-code</strong> <em>INT</em>|<em>l</em></dt>
+<dd>
+<p>specify the genetic code table to use, <em>l</em> to print a list of supported tables</p>
+</dd>
+<dt class="hdlist1"><strong>-c, --custom-tag</strong> <em>STRING</em></dt>
+<dd>
+<p>use this custom tag to store consequences rather than the default BCSQ tag</p>
 </dd>
 <dt class="hdlist1"><strong>--dump-gff</strong> <em>FILE</em></dt>
 <dd>
@@ -1802,6 +1917,31 @@ shows how is the input GFF viewed by the program.</p>
 <dd>
 <p>exclude sites for which <em>EXPRESSION</em> is true. For valid expressions see
 <strong><a href="#expressions">EXPRESSIONS</a></strong>.</p>
+</dd>
+<dt class="hdlist1"><strong>-F, --format</strong> <em>LIST</em></dt>
+<dd>
+<p>Additional fields to output apart from consequence, gene, transcript, biotype, strand, amino_acid_change, and dna_change.
+All coordinates are 1-based.</p>
+<div class="dlist">
+<dl>
+<dt class="hdlist1"><em>cds_position</em></dt>
+<dd>
+<p>position in the coding sequence and CDS length</p>
+</dd>
+<dt class="hdlist1"><em>exon</em></dt>
+<dd>
+<p>exon number and the number of exons in the transcript</p>
+</dd>
+<dt class="hdlist1"><em>exon_position</em></dt>
+<dd>
+<p>position within the exon and exon length</p>
+</dd>
+<dt class="hdlist1"><em>all</em></dt>
+<dd>
+<p>all of the above</p>
+</dd>
+</dl>
+</div>
 </dd>
 <dt class="hdlist1"><strong>-f, --fasta-ref</strong> <em>FILE</em></dt>
 <dd>
@@ -1814,7 +1954,7 @@ transcripts in malformatted GFFs with incorrect phase</p>
 </dd>
 <dt class="hdlist1"><strong>-g, --gff-annot</strong> <em>FILE</em></dt>
 <dd>
-<p>GFF3 annotation file (required), such as <a href="ftp://ftp.ensembl.org/pub/current_gff3/homo_sapiens" class="bare">ftp://ftp.ensembl.org/pub/current_gff3/homo_sapiens</a>.
+<p>GFF3 annotation file (required), such as <a href="http://ftp.ensembl.org/pub/current_gff3/homo_sapiens/" class="bare">http://ftp.ensembl.org/pub/current_gff3/homo_sapiens/</a>.
 The script <strong><a href="#gff2gff">gff2gff</a></strong> can help with conversion from non-standard GFF formats.
 An example of a minimal working GFF file:</p>
 </dd>
@@ -1960,11 +2100,17 @@ plain text output can be printed (<em>t</em>).</p>
 <dd>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
-<dt class="hdlist1"><strong>--unify-chr-names</strong> <em>0</em>|<em>1</em></dt>
+<dt class="hdlist1"><strong>--unify-chr-names</strong> <em>0</em>|<em>LIST</em></dt>
 <dd>
-<p>Automatically detect and unify chromosome naming conventions in the GFF, fasta
-and VCF, such as "chrX" vs "X". The chromosome names in the output VCF will match
-that of the input VCF. The default is to attempt the automatic translation.</p>
+<p>unify chromosome naming by stripping a prefix in VCF, GFF, fasta, respectively.
+For example, if the LIST is "chr,Chromosome,-", the program will trim the "chr" prefix
+in the VCF, "Chromosome" in the GFF, and the fasta will be left unchanged.
+The chromosome names in the output VCF will match that of the input VCF. The default is
+not to modify the sequence names.</p>
+</dd>
+<dt class="hdlist1"><strong>-v, --verbosity</strong> <em>INT</em></dt>
+<dd>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
 <dt class="hdlist1"><strong>-W</strong>[<em>FMT</em>]<strong>, -W</strong>[=<em>FMT</em>]<strong>, --write-index</strong>[=<em>FMT</em>]</dt>
 <dd>
@@ -1995,19 +2141,22 @@ one of "tbi" or "csi" depending on output file format.</p>
 </div>
 <div class="listingblock">
 <div class="content">
-<pre>    # Two separate VCF records at positions 2:122106101 and 2:122106102
+<pre>    # Two separate VCF records at positions chr2:121348525 and chr2:121348526
     # change the same codon. This UV-induced C&gt;T dinucleotide mutation
-    # has been annotated fully at the position 2:122106101 with
+    # has been annotated fully at the position chr2:121348526 with
     #   - consequence type
     #   - gene name
     #   - ensembl transcript ID
     #   - coding strand (+ fwd, - rev)
     #   - amino acid position (in the coding strand orientation)
     #   - list of corresponding VCF variants
+    #   - position in the coding sequence and CDS length (printed with -F)
+    #   - exon index and the number of exons (printed with -F)
+    #   - position within the exon and the exon length (printed with -F)
     # The annotation at the second position gives the position of the full
     # annotation
-    BCSQ=missense|CLASP1|ENST00000545861|-|1174P&gt;1174L|122106101G&gt;A+122106102G&gt;A
-    BCSQ=@122106101
+    BCSQ=@121348526
+    BCSQ=missense|CLASP1|ENST00000696935|protein_coding|-|1488P&gt;1488L|121348525G&gt;A+121348526G&gt;A|4463+4462/4680|39+39/41|195/207+194/207
 
     # A frame-restoring combination of two frameshift insertions C&gt;CG and T&gt;TGG
     BCSQ=@46115084
@@ -2184,6 +2333,10 @@ by the program ("Filter%d"). Applies to records that do not meet filter expressi
 <dd>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
+<dt class="hdlist1"><strong>-v, --verbosity</strong> <em>INT</em></dt>
+<dd>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
+</dd>
 <dt class="hdlist1"><strong>-W</strong>[<em>FMT</em>]<strong>, -W</strong>[=<em>FMT</em>]<strong>, --write-index</strong>[=<em>FMT</em>]</dt>
 <dd>
 <p>Automatically index the output file.  <em>FMT</em> is optional and can be
@@ -2203,7 +2356,7 @@ Without the <strong>-g</strong> option, multi-sample cross-check of samples in <
 <div class="paragraph">
 <p>Note that the interpretation of the discordance score depends on the options provided (specifically <strong>-e</strong> and
 <strong>-u</strong>) and on the available annotations (FORMAT/PL vs FORMAT/GT).
-The discordance score can be interpreted as the number of mismatching genotypes if only GT-vs-GT matching is performed.</p>
+The discordance score can be interpreted as the number of mismatching genotypes only if GT-vs-GT matching is performed.</p>
 </div>
 <div class="dlist">
 <dl>
@@ -2254,6 +2407,10 @@ commands.</p>
 <dd>
 <p>Include sites from query file (<em>qry:</em>) or genotype file (<em>gt:</em>) for which <em>EXPRESSION</em> is true.
 For valid expressions see <strong><a href="#expressions">EXPRESSIONS</a></strong>.</p>
+</dd>
+<dt class="hdlist1"><strong>--keep-refs</strong></dt>
+<dd>
+<p>Include monoallelic sites in comparison, by default they are excluded</p>
 </dd>
 <dt class="hdlist1"><strong>--n-matches</strong> <em>INT</em></dt>
 <dd>
@@ -2335,6 +2492,10 @@ Note that when the requested tag is not available, the program will attempt to u
 the other tag. The output includes the number of sites that were matched by the four
 possible modes (for example GT-vs-GT or GT-vs-PL).</p>
 </dd>
+<dt class="hdlist1"><strong>-v, --verbosity</strong> <em>INT</em></dt>
+<dd>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
+</dd>
 </dl>
 </div>
 <div class="paragraph">
@@ -2387,6 +2548,10 @@ Running with <strong>-s 0</strong> alone outputs the #CHROM header line only. No
 the list of samples, with each sample per line, can be obtained with <code>bcftools query</code> using
 the option <strong>-l, --list-samples</strong>.</p>
 </dd>
+<dt class="hdlist1"><strong>-v, --verbosity</strong> <em>INT</em></dt>
+<dd>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
+</dd>
 </dl>
 </div>
 </div>
@@ -2431,6 +2596,10 @@ using the input file name plus a <em>.csi</em> or <em>.tbi</em> extension</p>
 <dd>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
+<dt class="hdlist1"><strong>-v, --verbosity</strong> <em>INT</em></dt>
+<dd>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
+</dd>
 </dl>
 </div>
 </div>
@@ -2469,7 +2638,7 @@ in the other files.</p>
 </div>
 <div class="dlist">
 <dl>
-<dt class="hdlist1"><strong>-c, --collapse</strong> <em>snps</em>|<em>indels</em>|<em>both</em>|<em>all</em>|<em>some</em>|<em>none</em></dt>
+<dt class="hdlist1"><strong>-c, --collapse</strong> <em>snps</em>|<em>indels</em>|<em>both</em>|<em>all</em>|<em>some</em>|<em>none</em>|<em>id</em></dt>
 <dd>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
@@ -2538,6 +2707,10 @@ output, their names are controlled via <strong>-p</strong> instead.</p>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
 <dt class="hdlist1"><strong>--targets-overlap</strong> <em>0</em>|<em>1</em>|<em>2</em></dt>
+<dd>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
+</dd>
+<dt class="hdlist1"><strong>-v, --verbosity</strong> <em>INT</em></dt>
 <dd>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
@@ -2701,7 +2874,8 @@ if two asterisks <em>**</em> are appended, the unobserved allele will be removed
 </div>
 <div class="listingblock">
 <div class="content">
-<pre>-m none        ..  no new multiallelics, output multiple records instead
+<pre>-m exact       ..  require the exact same alleles
+-m none        ..  no new multiallelics, output multiple records instead
 -m snps        ..  allow multiallelic SNP records
 -m indels      ..  allow multiallelic indel records
 -m both        ..  both SNP and indel records can be multiallelic
@@ -2758,6 +2932,10 @@ the same order and consistent with the order of sequences in the VCF header.</p>
 <dd>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
+<dt class="hdlist1"><strong>-v, --verbosity</strong> <em>INT</em></dt>
+<dd>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
+</dd>
 <dt class="hdlist1"><strong>-W</strong>[<em>FMT</em>]<strong>, -W</strong>[=<em>FMT</em>]<strong>, --write-index</strong>[=<em>FMT</em>]</dt>
 <dd>
 <p>Automatically index the output file.  <em>FMT</em> is optional and can be
@@ -2806,7 +2984,8 @@ multiple regions and many alignment files are processed.</p>
 </dd>
 <dt class="hdlist1"><strong>-A, --count-orphans</strong></dt>
 <dd>
-<p>Do not skip anomalous read pairs in variant calling.</p>
+<p>Include anomalous read pairs in variant calling, i.e. reads with
+flag PAIRED but not PROPER_PAIR set. By default such reads are discarded.</p>
 </dd>
 <dt class="hdlist1"><strong>-b, --bam-list</strong> <em>FILE</em></dt>
 <dd>
@@ -2821,10 +3000,69 @@ by misalignments.</p>
 </dd>
 <dt class="hdlist1"><strong>-C, --adjust-MQ</strong> <em>INT</em></dt>
 <dd>
-<p>Coefficient  for  downgrading mapping quality for reads containing
-excessive mismatches. Given a read with a phred-scaled probability q of
-being generated from the mapped position, the new mapping quality is
-about sqrt((INT-q)/INT)*INT. A zero value (the default) disables this functionality.</p>
+<p>Coefficient for downgrading mapping quality for reads containing
+excessive mismatches.  Mismatches are counted as a proportion of the
+number of aligned bases ("M", "X" or "=" CIGAR operations), along with
+their quality, to derive an upper-bound of the mapping quality.
+Original mapping qualities lower than this are left intact, while
+higher ones are capped at the new adjusted score.</p>
+<div class="paragraph">
+<p>The exact formula is complex and likely tuned to specific instruments
+and specific alignment tools, so this option is disabled by default
+(indicated as having a zero value).  Variables in the formulae and
+their meaning are defined below.</p>
+</div>
+<div class="listingblock">
+<div class="content">
+<pre>Variable    Meaning / formula
+M           The number of matching CIGAR bases (operation "M", "X" or "=").
+X           The number of substitutions with quality &gt;= 13.
+SubQ        The summed quality of substitution bases included in X, capped
+            at a maximum of quality 33 per mismatching base.
+ClipQ       The summed quality of soft-clipped or hard-clipped bases. This
+            has no minimum or maximum quality threshold per base.  For
+            hard-clipped bases the per-base quality is taken as 13.
+
+T           SubQ - 10 * log10(M^X / X!) + ClipQ/5
+Cap         MAX(0, INT * sqrt((INT - T) / INT))</pre>
+</div>
+</div>
+<div class="paragraph">
+<p>Some notes on the impact of this.</p>
+</div>
+<div class="ulist">
+<ul>
+<li>
+<p>As the number of mismatches increases, the mapping quality cap
+reduces, eventually resulting in discarded alignments.</p>
+</li>
+<li>
+<p>High quality mismatches reduces the cap faster than low quality
+mismatches.</p>
+</li>
+<li>
+<p>The starting INT value also acts as a hard cap on mapping quality,
+even when zero mismatches are observed.</p>
+</li>
+<li>
+<p>Indels have no impact on the mapping quality.</p>
+<div class="paragraph">
+<p>The intent of this option is to work around aligners that compute a
+mapping quality using a local alignment without having any regard to
+the degree of clipping required or consideration of potential
+contamination or large scale insertions with respect to the reference.
+A record may align uniquely and have no close second match, but having
+a high number of mismatches may still imply that the reference is not
+the correct site.</p>
+</div>
+<div class="paragraph">
+<p>However we do not recommend use of this parameter unless you fully
+understand the impact of it and have determined that it is appropriate
+for your sequencing technology.</p>
+</div>
+</li>
+</ul>
+</div>
 </dd>
 <dt class="hdlist1"><strong>-D, --full-BAQ</strong></dt>
 <dd>
@@ -2851,7 +3089,8 @@ in <strong>samtools mpileup</strong> the default was highly likely to be increas
 This behavior was problematic when working with a combination of
 single- and multi-sample bams, therefore in <strong>bcftools mpileup</strong> the user
 is given the full control (and responsibility), and an informative message
-is printed instead [250]</p>
+is printed instead. Passing zero for this option sets it to the highest possible
+value, effectively removing the depth limit [250]</p>
 </dd>
 <dt class="hdlist1"><strong>-E, --redo-BAQ</strong></dt>
 <dd>
@@ -3069,6 +3308,15 @@ will take care of this, but to write to an entirely numeric filename use <strong
 <dd>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
+<dt class="hdlist1"><strong>--progress</strong>[=<em>INT</em>]</dt>
+<dd>
+<p>Periodically print the current position (CHR:POS) of the pileup to standard
+error, to indicate how far the program has progressed. A line of the form
+"<code>[progress] mpileup: 1:1234567</code>" is printed for the first position and then
+about once every <em>INT</em> seconds; with <em>INT</em>=0 it is printed for every position.
+Positions outside the requested regions or targets may also be reported. Note
+that <em>INT</em> must follow with no space, e.g. <strong>--progress=10</strong>. Default: 60.</p>
+</dd>
 <dt class="hdlist1"><strong>--threads</strong> <em>INT</em></dt>
 <dd>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
@@ -3090,6 +3338,10 @@ used by the earlier Bcftools releases.  For excample BQBZ becomes
 BQB.</pre>
 </div>
 </div>
+</dd>
+<dt class="hdlist1"><strong>-v, --verbosity</strong> <em>INT</em></dt>
+<dd>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
 <dt class="hdlist1"><strong>-W</strong>[<em>FMT</em>]<strong>, -W</strong>[=<em>FMT</em>]<strong>, --write-index</strong>[=<em>FMT</em>]</dt>
 <dd>
@@ -3298,7 +3550,7 @@ but may not other aligners.</p>
 <div class="content">
 <pre>    bcftools mpileup -Ou -f ref.fa aln.bam | \
     bcftools call -Ou -mv | \
-    bcftools filter -s LowQual -e '%QUAL&lt;20 || DP&gt;100' &gt; var.flt.vcf</pre>
+    bcftools filter -s LowQual -e 'QUAL&lt;20 || DP&gt;100' &gt; var.flt.vcf</pre>
 </div>
 </div>
 </div>
@@ -3322,7 +3574,7 @@ See also <strong>--atom-overlaps</strong> and <strong>--old-rec-tag</strong>.</p
 <dd>
 <p>Alleles missing because of an overlapping variant can be set either
 to missing (.) or to the star alele (*), as recommended by
-the VCF specification. IMPORTANT: Note that asterisk is expaneded
+the VCF specification. IMPORTANT: Note that asterisk is expanded
 by shell and must be put in quotes or escaped by a backslash:</p>
 </dd>
 </dl>
@@ -3358,7 +3610,8 @@ but will not attempt to fix PL or other fields. Also note, and this
 cannot be stressed enough, that <em>s</em> will NOT fix strand issues in
 your VCF, do NOT use it for that purpose!!! (Instead see
 <a href="http://samtools.github.io/bcftools/howtos/plugin.af-dist.html" class="bare">http://samtools.github.io/bcftools/howtos/plugin.af-dist.html</a> and
-&lt;<a href="http://samtools.github.io/bcftools/howtos/plugin.fixref.html&gt;" class="bare">http://samtools.github.io/bcftools/howtos/plugin.fixref.html&gt;</a>.)</p>
+&lt;<a href="http://samtools.github.io/bcftools/howtos/plugin.fixref.html&gt;" class="bare">http://samtools.github.io/bcftools/howtos/plugin.fixref.html&gt;</a>.)
+See also the option <strong>-N, --no-realign</strong>.</p>
 </dd>
 <dt class="hdlist1"><strong>-d, --rm-dup</strong> <em>snps</em>|<em>indels</em>|<em>both</em>|<em>all</em>|<em>exact</em></dt>
 <dd>
@@ -3368,12 +3621,17 @@ See also <strong>--collapse</strong> in <strong><a href="#common_options">Common
 <dt class="hdlist1"><strong>-D, --remove-duplicates</strong></dt>
 <dd>
 <p>If a record is present in multiple files, output only the first instance.
-Alias for <strong>-d none</strong>, deprecated.</p>
+Alias for <strong>-d exact</strong>, deprecated.</p>
+</dd>
+<dt class="hdlist1"><strong>-e, --exclude</strong> <em>EXPRESSION</em></dt>
+<dd>
+<p>do not normalize input records for which <em>EXPRESSION</em> is true. For valid expressions see
+<strong><a href="#expressions">EXPRESSIONS</a></strong>. Note that duplicate removal ignores this option.</p>
 </dd>
 <dt class="hdlist1"><strong>-f, --fasta-ref</strong> <em>FILE</em><a id="fasta_ref"></a></dt>
 <dd>
 <p>reference sequence. Supplying this option will turn on left-alignment
-and normalization, however, see also the <strong><a href="#do_not_normalize">--do-not-normalize</a></strong>
+and normalization, however, see also the <strong><a href="#do_not_normalize">--no-realign</a></strong>
 option below.</p>
 </dd>
 <dt class="hdlist1"><strong>--force</strong></dt>
@@ -3386,6 +3644,11 @@ are encountered, discarding such tags. (Experimental, use at your own risk.)</p>
 <p>when a GFF file is provided, follow HGVS 3&#8217;rule and right-align variants in transcripts on the forward
 strand.  In case of overlapping transcripts, the default mode is to left-align the variant. For a
 description of the supported GFF3 file format see <strong><a href="#csq">bcftools csq</a></strong>.</p>
+</dd>
+<dt class="hdlist1"><strong>-i, --include</strong> <em>EXPRESSION</em></dt>
+<dd>
+<p>normalize only input records for which <em>EXPRESSION</em> is true. For valid expressions see
+<strong><a href="#expressions">EXPRESSIONS</a></strong>. Note that duplicate removal ignores this option.</p>
 </dd>
 <dt class="hdlist1"><strong>--keep-sum</strong> <em>TAG</em>[,&#8230;&#8203;]</dt>
 <dd>
@@ -3411,15 +3674,22 @@ biallelic sites with both <strong>-m -snps</strong> and <strong>-m -indels</stro
 <p>use the reference (<em>0</em>) or missing (<em>.</em>) allele for overlapping alleles after
 splitting multiallelic sites</p>
 </dd>
+<dt class="hdlist1"><strong>-N, --no-realign</strong> [<em>NUM</em>]<a id="do_not_normalize"></a></dt>
+<dd>
+<p>do not realign indels and symbolic alleles (normally performed
+when <strong>-f, --fasta-ref</strong> option is provided). If <em>NUM</em> is given,
+skip realignment only for events longer than <em>NUM</em> bp. Note
+that <em>NUM</em> must follow with no space, e.g. <strong>-N1000</strong> or <strong>--no-realign=1000</strong>.
+Previously named <strong>--do-not-normalize</strong> and did not accept an argument.</p>
+</dd>
+<dt class="hdlist1"><strong>--no-update</strong> <em>LIST</em></dt>
+<dd>
+<p>Do not recalculate INFO tags from GT.
+Currently supported tags: AC,AN</p>
+</dd>
 <dt class="hdlist1"><strong>--no-version</strong></dt>
 <dd>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
-</dd>
-<dt class="hdlist1"><strong>-N, --do-not-normalize</strong><a id="do_not_normalize"></a></dt>
-<dd>
-<p>the <em>-c s</em> option can be used to fix or set the REF allele from the
-reference <em>-f</em>. The <em>-N</em> option will not turn on indel normalisation
-as the <em>-f</em> option normally implies</p>
 </dd>
 <dt class="hdlist1"><strong>--old-rec-tag</strong> <em>STR</em></dt>
 <dd>
@@ -3433,6 +3703,14 @@ annotation is CHROM|POS|REF|ALT|USED_ALT_IDX.</p>
 <dt class="hdlist1"><strong>-O, --output-type</strong> <em>b</em>|<em>u</em>|<em>z</em>|<em>v</em>[0-9]</dt>
 <dd>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
+</dd>
+<dt class="hdlist1"><strong>--progress</strong>[=<em>INT</em>]</dt>
+<dd>
+<p>Periodically print the position (CHR:POS) of the record being processed to
+standard error, to indicate how far the program has progressed. A line of the
+form "<code>[progress] norm: 1:1234567</code>" is printed for the first record and then
+about once every <em>INT</em> seconds; with <em>INT</em>=0 it is printed for every record.
+Note that <em>INT</em> must follow with no space, e.g. <strong>--progress=10</strong>. Default: 60.</p>
 </dd>
 <dt class="hdlist1"><strong>-r, --regions</strong> <em>chr</em>|<em>chr:pos</em>|<em>chr:from-to</em>|<em>chr:from-</em>[,&#8230;&#8203;]</dt>
 <dd>
@@ -3450,6 +3728,11 @@ annotation is CHROM|POS|REF|ALT|USED_ALT_IDX.</p>
 <dd>
 <p>when merging (<em>-m+</em>), merged site is PASS only if all sites being merged PASS</p>
 </dd>
+<dt class="hdlist1"><strong>-S, --sort</strong> <em>pos</em>|<em>lex</em></dt>
+<dd>
+<p>when splitting sites or processing duplicates, sort records on output by
+POS only (<em>pos</em>, the default) or by POS and lexicographically by REF+ALT (<em>lex</em>)</p>
+</dd>
 <dt class="hdlist1"><strong>-t, --targets</strong> <em>LIST</em></dt>
 <dd>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
@@ -3463,6 +3746,10 @@ annotation is CHROM|POS|REF|ALT|USED_ALT_IDX.</p>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
 <dt class="hdlist1"><strong>--threads</strong> <em>INT</em></dt>
+<dd>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
+</dd>
+<dt class="hdlist1"><strong>-v, --verbosity</strong> <em>INT</em></dt>
 <dd>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
@@ -3532,7 +3819,7 @@ the usage examples that each plugin comes with.</p>
 </div>
 </div>
 <div class="sect3">
-<h4 id="_vcf_output_options_2">VCF output options:</h4>
+<h4 id="_vcf_output_options">VCF output options:</h4>
 <div class="dlist">
 <dl>
 <dt class="hdlist1"><strong>--no-version</strong></dt>
@@ -3579,9 +3866,9 @@ one of "tbi" or "csi" depending on output file format.</p>
     in the list of directories.</p>
 </div>
 </dd>
-<dt class="hdlist1"><strong>-v, --verbose</strong></dt>
+<dt class="hdlist1"><strong>-v, --verbosity</strong> <em>INT</em></dt>
 <dd>
-<p>print debugging information to debug plugin failure</p>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
 <dt class="hdlist1"><strong>-V, --version</strong></dt>
 <dd>
@@ -3605,6 +3892,10 @@ one of "tbi" or "csi" depending on output file format.</p>
 <dt class="hdlist1"><strong>af-dist</strong></dt>
 <dd>
 <p>collect AF deviation stats and GT probability distribution given AF and assuming HWE</p>
+</dd>
+<dt class="hdlist1"><strong>vrfs</strong></dt>
+<dd>
+<p>assess site noisiness (variant read frequency score) from a large number of unaffected parental samples</p>
 </dd>
 <dt class="hdlist1"><strong>allele-length</strong></dt>
 <dd>
@@ -3775,8 +4066,9 @@ to <strong>smpl-stats</strong> and <strong>trio-stats</strong></p>
 </dd>
 <dt class="hdlist1"><strong>prune</strong></dt>
 <dd>
-<p>prune sites by missingness, allele frequency or linkage disequilibrium.
-Alternatively, annotate sites with r2, Lewontin&#8217;s D' (PMID:19433632), Ragsdale&#8217;s D (PMID:31697386).</p>
+<p>annotate sites with or prune sites by the number of variants within a window, Lewontin&#8217;s D
+(doi:10.1093/molbev/msz265), Ragsdale&#8217;s D (doi:10.1534/genetics.108.093153), or correlation
+coefficient r-squared.</p>
 </dd>
 <dt class="hdlist1"><strong>remove-overlaps</strong></dt>
 <dd>
@@ -3810,7 +4102,7 @@ bcftools/csq. These can be added as a new INFO field to the VCF or in a custom t
 <p>Convert between similar tags, such as GL,PL,GP or QR,QA,QS or tags with localized alleles e.g. LPL,LAD.
 See <a href="http://samtools.github.io/bcftools/howtos/plugin.tag2tag.html" class="bare">http://samtools.github.io/bcftools/howtos/plugin.tag2tag.html</a> for more.</p>
 </dd>
-<dt class="hdlist1"><strong>trio-dnm2</strong></dt>
+<dt class="hdlist1"><strong>trio-dnm3</strong></dt>
 <dd>
 <p>screen variants for possible de-novo mutations in trios</p>
 </dd>
@@ -3830,6 +4122,14 @@ See <a href="http://samtools.github.io/bcftools/howtos/plugin.tag2tag.html" clas
 <dt class="hdlist1"><strong>variantkey-hex</strong></dt>
 <dd>
 <p>generate unsorted VariantKey-RSid index files in hexadecimal format</p>
+</dd>
+<dt class="hdlist1"><strong>vcf2table</strong></dt>
+<dd>
+<p>print the variants as a set of tables</p>
+</dd>
+<dt class="hdlist1"><strong>vrfs</strong></dt>
+<dd>
+<p>assess site noisiness (variant read frequency score) from a large number of reference samples</p>
 </dd>
 </dl>
 </div>
@@ -3916,7 +4216,7 @@ in by default, see the section <strong>Optional Compilation with GSL</strong> in
 file for help.</p>
 </div>
 <div class="sect3">
-<h4 id="_general_options_2">General options:</h4>
+<h4 id="_general_options_3">General options:</h4>
 <div class="dlist">
 <dl>
 <dt class="hdlist1"><strong>-o, --output-dir</strong> <em>path</em></dt>
@@ -3951,10 +4251,11 @@ file for help.</p>
 <dd>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
-<dt class="hdlist1"><strong>-v, --verbose</strong></dt>
+<dt class="hdlist1"><strong>-v, --verbosity</strong> <em>INT</em></dt>
 <dd>
 <p>verbose debugging output which gives hints about the thresholds and decisions made
-by the program. Note that the exact output can change between versions.</p>
+by the program. Note that the exact output can change between versions.
+See also <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
 </dl>
 </div>
@@ -4027,7 +4328,8 @@ fields will be still printed but instead of their actual value, <em>STR</em> wil
 </dd>
 <dt class="hdlist1"><strong>-H, --print-header</strong></dt>
 <dd>
-<p>print header</p>
+<p>print header. By default, the header is printed with column indices, e.g. "#[1]CHROM".
+These can be suppressed by giving the option twice, "<code>-HH</code>".</p>
 </dd>
 <dt class="hdlist1"><strong>-i, --include</strong> <em>EXPRESSION</em></dt>
 <dd>
@@ -4091,6 +4393,10 @@ print "." instead</p>
 <dd>
 <p>process multiple VCFs listed in the file</p>
 </dd>
+<dt class="hdlist1"><strong>--verbosity</strong> <em>INT</em></dt>
+<dd>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
+</dd>
 </dl>
 </div>
 <div class="sect3">
@@ -4103,6 +4409,7 @@ print "." instead</p>
 %FIRST_ALT      Alias for %ALT{0}
 %FORMAT         Prints all FORMAT fields or a subset of samples with -s or -S
 %GT             Genotype (e.g. 0/1)
+%FUNCTION       Functions supported by the -i/-e filtering expressions (e.g. "[ %sSUM(FMT/AD)] %SUM(FMT/AD) %SUM(INFO/AD)")
 %INFO           Prints the whole INFO column
 %INFO/TAG       Any tag in the INFO column
 %IUPACGT        Genotype translated to IUPAC ambiguity codes (e.g. M instead of C/A)
@@ -4116,6 +4423,7 @@ print "." instead</p>
 %TBCSQ          Translated FORMAT/BCSQ. See the csq command above for explanation and examples.
 %TGT            Translated genotype (e.g. C/A)
 %TYPE           Variant type (REF, SNP, MNP, INDEL, BND, OTHER)
+%VKX            VariantKey, biallelic hexadecimal encoding of CHROM,POS,REF,ALT (https://github.com/tecnickcom/variantkey)
 []              Format fields must be enclosed in brackets to loop over all samples
 \n              new line
 \t              tab character</pre>
@@ -4187,6 +4495,12 @@ bcftools query -f '[%SAMPLE %GT %DP\n]' -i 'FMT/DP=1 || FMT/DP=2' file.vcf
 bcftools query -f '[%SAMPLE %GT %DP\n]' -i 'FMT/DP=1 |  FMT/DP=2' file.vcf</pre>
 </div>
 </div>
+<div class="literalblock">
+<div class="content">
+<pre># Refer to ID column vs INFO/ID tag vs FORMAT/ID tag
+bcftools query -f 'columnID=%ID   infoID=%INFO/ID  [fmtID=%ID ]  [columnID=%/ID]'</pre>
+</div>
+</div>
 </div>
 </div>
 <div class="sect2">
@@ -4206,11 +4520,12 @@ the fai file will be removed</p>
 <dd>
 <p>new VCF header</p>
 </dd>
-<dt class="hdlist1"><strong>-o, --output</strong> <em>FILE</em></dt>
+<dt class="hdlist1"><strong>-n, --samples-list</strong> <em>LIST</em></dt>
 <dd>
-<p>see <strong><a href="#common_options">Common Options</a></strong></p>
+<p>comma-separated list of new sample names</p>
 </dd>
 <dt class="hdlist1"><strong>-s, --samples</strong> <em>FILE</em></dt>
+<dt class="hdlist1"><strong>-N, --samples-file</strong> <em>FILE</em></dt>
 <dd>
 <p>new sample names, one name per line, in the same order as they appear
 in the VCF file. Alternatively, only samples which need to be renamed
@@ -4219,11 +4534,19 @@ each on a separate line. If a sample name contains spaces, the
 spaces can be escaped using the backslash character, for example
 "Not\ a\ good\ sample\ name".</p>
 </dd>
+<dt class="hdlist1"><strong>-o, --output</strong> <em>FILE</em></dt>
+<dd>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
+</dd>
 <dt class="hdlist1"><strong>-T, --temp-prefix</strong> <em>PATH</em></dt>
 <dd>
 <p>this option is ignored, but left for compatibility with earlier versions of bcftools.</p>
 </dd>
 <dt class="hdlist1"><strong>--threads</strong> <em>INT</em></dt>
+<dd>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
+</dd>
+<dt class="hdlist1"><strong>-v, --verbosity</strong> <em>INT</em></dt>
 <dd>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
@@ -4234,7 +4557,8 @@ spaces can be escaped using the backslash character, for example
 <h3 id="roh">bcftools roh [<em>OPTIONS</em>] <em>file.vcf.gz</em></h3>
 <div class="paragraph">
 <p>A program for detecting runs of homo/autozygosity. Only bi-allelic sites
-are considered.</p>
+are considered. The results can be visualized in HTML/JavaScript using
+the <strong><a href="#roh-viz">roh-viz</a></strong> script.</p>
 </div>
 <div class="sect3">
 <h4 id="_the_hmm_model">The HMM model:</h4>
@@ -4262,7 +4586,7 @@ Transition probabilities:
 </div>
 </div>
 <div class="sect3">
-<h4 id="_general_options_3">General Options:</h4>
+<h4 id="_general_options_4">General Options:</h4>
 <div class="dlist">
 <dl>
 <dt class="hdlist1"><strong>--AF-dflt</strong> <em>FLOAT</em></dt>
@@ -4415,6 +4739,10 @@ a compressed output.</p>
 <dd>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
+<dt class="hdlist1"><strong>-v, --verbosity</strong> <em>INT</em></dt>
+<dd>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
+</dd>
 </dl>
 </div>
 </div>
@@ -4461,6 +4789,14 @@ your system limit on the number of open files ("ulimit") may need to be increase
 <dd>
 <p>Use this directory to store temporary files. If the last six characters of the string DIR are XXXXXX,
 then these are replaced with a string that makes the directory name unique.</p>
+</dd>
+<dt class="hdlist1"><strong>--threads</strong> <em>INT</em></dt>
+<dd>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
+</dd>
+<dt class="hdlist1"><strong>-v, --verbosity</strong> <em>INT</em></dt>
+<dd>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
 <dt class="hdlist1"><strong>-W</strong>[<em>FMT</em>]<strong>, -W</strong>[=<em>FMT</em>]<strong>, --write-index</strong>[=<em>FMT</em>]</dt>
 <dd>
@@ -4587,9 +4923,9 @@ sites") or which do not have the ID column set ("novel sites").</p>
 <dd>
 <p>collect Ts/Tv stats for any tag using the given binning [0:1:100]</p>
 </dd>
-<dt class="hdlist1"><strong>-v, --verbose</strong></dt>
+<dt class="hdlist1"><strong>-v, --verbosity</strong> <em>INT</em></dt>
 <dd>
-<p>produce verbose per-site and per-sample output</p>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
 </dl>
 </div>
@@ -4642,6 +4978,14 @@ best compression.</p>
 </div>
 <div class="dlist">
 <dl>
+<dt class="hdlist1"><strong>--progress</strong>[=<em>INT</em>]</dt>
+<dd>
+<p>Periodically print the position (CHR:POS) of the record being processed to
+standard error, to indicate how far the program has progressed. A line of the
+form "<code>[progress] view: 1:1234567</code>" is printed for the first record and then
+about once every <em>INT</em> seconds; with <em>INT</em>=0 it is printed for every record.
+Note that <em>INT</em> must follow with no space, e.g. <strong>--progress=10</strong>. Default: 60.</p>
+</dd>
 <dt class="hdlist1"><strong>-r, --regions</strong> <em>chr</em>|<em>chr:pos</em>|<em>chr:from-to</em>|<em>chr:from-</em>[,&#8230;&#8203;]</dt>
 <dd>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
@@ -4670,6 +5014,10 @@ best compression.</p>
 <dd>
 <p>see <strong><a href="#common_options">Common Options</a></strong></p>
 </dd>
+<dt class="hdlist1"><strong>--verbosity</strong> <em>INT</em></dt>
+<dd>
+<p>see <strong><a href="#common_options">Common Options</a></strong></p>
+</dd>
 <dt class="hdlist1"><strong>-W</strong>[<em>FMT</em>]<strong>, -W</strong>[=<em>FMT</em>]<strong>, --write-index</strong>[=<em>FMT</em>]</dt>
 <dd>
 <p>Automatically index the output file.  <em>FMT</em> is optional and can be
@@ -4682,7 +5030,7 @@ one of "tbi" or "csi" depending on output file format.</p>
 <h4 id="_subset_options">Subset options:</h4>
 <div class="dlist">
 <dl>
-<dt class="hdlist1"><strong>-A, --trim-unseen-alleles</strong></dt>
+<dt class="hdlist1"><strong>-A, --trim-unseen-allele</strong></dt>
 <dd>
 <p>remove the unseen allele <em>&lt;*&gt;</em> or <em>&lt;NON_REF&gt;</em> at variant sites when the option is given once (-A) or
 at all sites when the options is given twice (<em>-AA</em>).</p>
@@ -4827,7 +5175,7 @@ when available to avoid parsing sample fields.</p>
 non-missing genotype. Note that the missingness is determined from INFO/AN
 and AC tags when available to avoid parsing sample fields.</p>
 </dd>
-<dt class="hdlist1"><strong>-v, --types</strong> <em>snps</em>|<em>indels</em>|<em>mnps</em>|<em>other</em></dt>
+<dt class="hdlist1"><strong>-v, --types</strong> <em>snps</em>|<em>indels</em>|<em>mnps</em>|<em>ref</em>|<em>bnd</em>|<em>other</em>|<em>overlap</em></dt>
 <dd>
 <p>comma-separated list of variant types to select. Site is selected if
 any of the ALT alleles is of the type requested. Types are determined
@@ -4835,7 +5183,7 @@ by comparing the REF and ALT alleles in the VCF record not INFO tags
 like INFO/INDEL or INFO/VT. Use <strong>--include</strong> to select based on INFO
 tags.</p>
 </dd>
-<dt class="hdlist1"><strong>-V, --exclude-types</strong> <em>snps</em>|<em>indels</em>|<em>mnps</em>|<em>ref</em>|<em>bnd</em>|<em>other</em></dt>
+<dt class="hdlist1"><strong>-V, --exclude-types</strong> <em>snps</em>|<em>indels</em>|<em>mnps</em>|<em>ref</em>|<em>bnd</em>|<em>other</em>|<em>overlap</em></dt>
 <dd>
 <p>comma-separated list of variant types to exclude. Site is excluded if
 any of the ALT alleles is of the type requested. Types are determined
@@ -4963,6 +5311,65 @@ plot-vcfstats -p outdir file.vchk</pre>
 <pre># The final looks can be customized by editing the generated
 # 'outdir/plot.py' script and re-running manually
 cd outdir &amp;&amp; python plot.py &amp;&amp; pdflatex summary.tex</pre>
+</div>
+</div>
+</div>
+</div>
+</div>
+<div class="sect2">
+<h3 id="roh-viz">roh-viz [<em>OPTIONS</em>]</h3>
+<div class="paragraph">
+<p>Script for visualizing the output of <strong><a href="#roh">bcftools roh</a></strong>. It creates
+a HTML/JavaScript document which can be interactively viewed in your favorite
+web browser.</p>
+</div>
+<div class="dlist">
+<dl>
+<dt class="hdlist1"><strong>-i, --RoH-file</strong> <em>FILE</em></dt>
+<dd>
+<p>Output of bcftools/roh</p>
+</dd>
+<dt class="hdlist1"><strong>-l, --min-length</strong> <em>NUM</em></dt>
+<dd>
+<p>Minimum length of ROH [1e6]</p>
+</dd>
+<dt class="hdlist1"><strong>-o, --output</strong> <em>FILE</em></dt>
+<dd>
+<p>HTML output file</p>
+</dd>
+<dt class="hdlist1"><strong>-r, --regions</strong> <em>LIST</em></dt>
+<dd>
+<p>List of chromosomes/regions</p>
+</dd>
+<dt class="hdlist1"><strong>-s, --samples</strong> <em>LIST</em></dt>
+<dd>
+<p>List of samples to show</p>
+</dd>
+<dt class="hdlist1"><strong>-v, --VCF-file</strong> <em>FILE</em></dt>
+<dd>
+<p>VCF file to determine homozygosity rate</p>
+</dd>
+</dl>
+</div>
+<div class="paragraph">
+<p><strong>-h, -?, --help</strong>
+    This help message</p>
+</div>
+<div class="paragraph">
+<p><strong>Example:</strong></p>
+</div>
+<div class="openblock">
+<div class="content">
+<div class="literalblock">
+<div class="content">
+<pre># Find RoH regions
+bcftools roh --AF-dflt 0.5 -G 30 -Or -o roh.txt file.bcf</pre>
+</div>
+</div>
+<div class="literalblock">
+<div class="content">
+<pre># Create HTML/JavaScript visualization
+roh-viz -r roh.txt -v file.bcf -o output.html</pre>
 </div>
 </div>
 </div>
@@ -5188,14 +5595,14 @@ they will evaluate to a vector of per-sample values when applied on FORMAT tags:
 </div>
 <div class="literalblock">
 <div class="content">
-<pre>SMPL_MAX, SMPL_MIN, SMPL_AVG, SMPL_MEAN, SMPL_MEDIAN, SMPL_STDEV, SMPL_SUM,
-sMAX, sMIN, sAVG, sMEAN, sMEDIAN, sSTDEV, sSUM</pre>
+<pre>SMPL_MAX, SMPL_MIN, SMPL_AVG, SMPL_MEAN, SMPL_MEDIAN, SMPL_STDEV, SMPL_SUM, SMPL_COUNT,
+sMAX, sMIN, sAVG, sMEAN, sMEDIAN, sSTDEV, sSUM, sCOUNT</pre>
 </div>
 </div>
 </li>
 <li>
-<p>two-tailed binomial test. Note that for N=0 the test evaluates to a missing value
-and when FORMAT/GT is used to determine the vector indices, it evaluates to 1 for
+<p>two-tailed binomial and fisher test. Note that for N=0 the test evaluates to a missing
+value and when FORMAT/GT is used to determine the vector indices, it evaluates to 1 for
 homozygous genotypes.</p>
 <div class="literalblock">
 <div class="content">
@@ -5204,14 +5611,22 @@ binom(AD[0],AD[1])           .. or the fields can be given explicitly
 phred(binom())               .. the same as binom but phred-scaled</pre>
 </div>
 </div>
+<div class="literalblock">
+<div class="content">
+<pre>fisher(INFO/DP4)
+fisher(FORMAT/DP4)
+fisher(FMT/ADF,FMT/ADR)              .. GT can be used to determine the correct indices
+fisher(FMT/ADF[:0,1],FMT/ADR[:0,1])  .. or the fields can be given explicitly</pre>
+</div>
+</div>
 </li>
 <li>
 <p>variables calculated on the fly if not present: number of alternate alleles;
 number of samples; count of alternate alleles; minor allele count (similar to
-AC but is always smaller than 0.5); frequency of alternate alleles (AF=AC/AN);
+AC but always picks the allele with frequency smaller than 0.5); frequency of alternate alleles (AF=AC/AN);
 frequency of minor alleles (MAF=MAC/AN); number of alleles in called genotypes;
 number of samples with missing genotype; fraction of samples with missing genotype;
-indel length (deletions negative, insertions positive)</p>
+indel length (deletions negative, insertions positive, balanced substitutions zero)</p>
 <div class="literalblock">
 <div class="content">
 <pre>N_ALT, N_SAMPLES, AC, MAC, AF, MAF, AN, N_MISSING, F_MISSING, ILEN</pre>
@@ -5284,13 +5699,13 @@ compute the resulting vector C:</p>
 <div class="ulist">
 <ul>
 <li>
-<p>C_i = A_i + B_i when length(A)==B(A) and sets length&#169;=length(A)</p>
+<p>C_i = A_i + B_i when length(A)==B(A) and sets length(C)=length(A)</p>
 </li>
 <li>
-<p>C_i = A_i + B_0 when length(B)=1 and sets length&#169;=length(A)</p>
+<p>C_i = A_i + B_0 when length(B)=1 and sets length(C)=length(A)</p>
 </li>
 <li>
-<p>C_i = A_0 + B_i when length(A)=1 and sets length&#169;=length(B)</p>
+<p>C_i = A_0 + B_i when length(A)=1 and sets length(C)=length(B)</p>
 </li>
 <li>
 <p>throw an error when length(A)!=length(B) AND length(A)!=1 AND length(B)!=1</p>
@@ -5400,7 +5815,7 @@ that the whole expression is passed to the program as intended:</p>
 <div class="content">
 <div class="literalblock">
 <div class="content">
-<pre>bcftools view -i '%ID!="." &amp; MAF[0]&lt;0.01'</pre>
+<pre>bcftools view -i 'ID!="." &amp; MAF[0]&lt;0.01'</pre>
 </div>
 </div>
 </div>
@@ -5508,7 +5923,7 @@ Copyright (c) Genome Research Ltd.</p>
 </div>
 <div id="footer">
 <div id="footer-text">
-Last updated 2024-04-15 15:10:13 +0100
+Last updated 2026-10-27 07:56:46 UTC
 </div>
 </div>
 </body>

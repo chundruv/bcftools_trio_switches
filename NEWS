@@ -3,6 +3,642 @@
 
 Changes affecting the whole of bcftools, or multiple commands:
 
+* The `-i/-e` filtering expressions, query format strings, and
+  +fill-tags expressions
+
+    - Add an optional sample selection expression to MAX, MIN, AVG, MEAN,
+      MEDIAN, STDEV, and SUM (#2444)
+
+    - Fixed a bug where explicit allele subscripts of AC[], AF[] were ignored.
+      The bug was introduced in bcftools 1.24 (#2623)
+
+    - When AC, AN, MAC, AF, and MAF are used in -i/-e expressions, their values
+      are now taken, record by record, from the first source available:
+      INFO/{AC,AN,AF}, or computed on the fly from FORMAT/GT.
+
+      With the INFO/ prefix, e.g. INFO/AN, the values are never calculated from
+      FORMAT/GT; they are set to missing when the INFO fields are absent, and it
+      is an error when the header does not define them.
+
+      Without the prefix, e.g. AF, text VCFs are now parsed in full by commands
+      like `query` and `stats`; previously, when the header defined INFO/AC and INFO/AN,
+      the samples were not parsed and records without INFO/AC,AN crashed query.
+
+      In +fill-tags expressions with -S, AF, MAF, AC, AN and MAC without the
+      prefix are now always calculated from the genotypes of the group,
+      previously INFO values of all samples were used when the header defined
+      INFO/AC and INFO/AN.
+
+
+Changes affecting specific commands:
+
+* bcftools +af-dist
+
+    - Skip sites with missing AF, previously these were counted in the histograms
+
+    - Fix a serious bug in per-sample output, introduced with the -s, --samples
+      option (#2627)
+
+* bcftools annotate
+
+    - Fix a bug where later overlapping annotations are ignored when an earlier
+      value is missing, and correct FORMAT handling of missing values and sample
+      mappings (#2616)
+
+    - With `-c .TAG` and `-l TAG:sum|avg|min|max`, missing values were included
+      in the arithmetic, producing invalid values such as -2147483640 or nan.
+      Missing values are now skipped and the result is calculated from the
+      non-missing values only
+
+* bcftools concat
+
+    - Speed up concatenation of BGZF-compressed VCF and BCF files by copying
+      compatible compressed blocks without recompression (#2618)
+
+    - Exit with an error on input read or close failures instead of returning
+      success with incomplete output
+
+* bcftools convert
+
+    - Fix `-s/-S` combined with `-i/-e`, which failed with an error or an
+      assertion on FORMAT expressions. The expression is now evaluated on the
+      selected samples only
+
+* bcftools csq
+
+    - Fix `-s - -O t` combined with `-i/-e` failing on FORMAT expressions, and
+      evaluating AF and similar without samples, because the samples were
+      dropped before filtering
+
+* bcftools +fill-tags
+
+    - Fix AC, AF calculations in polyploid genotypes (#2624)
+
+    - Fix `-t AF` on sites-only VCFs producing bogus values when INFO/AN or
+      INFO/AC are missing
+
+* bcftools filter
+
+    - Fix `-S .` and `-S 0` producing bogus AN and AC values such as 2147483646
+      when the original INFO/AN or INFO/AC values were missing
+
+* bcftools +guess-ploidy
+
+    - Fix `--AF-tag` with missing AF values turning all results into NaN
+
+* bcftools +impute-info
+
+    - Samples with missing GP were counted as confident hom-ref calls, inflating
+      the INFO score. Such samples are now skipped
+
+* bcftools +indel-stats
+
+    - Fix a crash and incorrect statistics when FORMAT/AD of a genotype allele
+      is missing
+
+* bcftools norm
+
+    - Add new -A, --deatomize option (#327,#1724,#1886,#1843,#2229,#2438,#2460)
+
+    - Fix `-m- --keep-sum AD` adding ALT depths to a missing REF depth, which
+      produced invalid negative depths. The REF depth is now left missing (#2626)
+
+    - Fix `-a` atomization producing invalid depths when summing FORMAT/AD or
+      INFO/AD values of alleles that collapse into the same atomized allele and
+      some of the depths are missing. Missing depths are now skipped
+
+* bcftools +parental-origin
+
+    - Fix `-t dup` returning NaN when FORMAT/AD is missing at one of the sites.
+      Missing AD is now treated as no coverage
+
+* bcftools query
+
+    - Fix `query -f '%TGT'` and `'%IUPACGT'` to work with sites with 64 or more
+      ALT alleles (#2613)
+
+* bcftools roh
+
+    - Fix --estimate-AF with -s/-S so that requesting frequencies from all samples
+      actually does as advertised
+
+    - Prevent out-of-bounds INFO AF access, including with --include-noalt;
+      handle missing AF values and reject invalid frequencies. Prevent a crash in
+      GT-only mode when a record lacks usable GT data.
+
+    - New option --noalt-PL to set the default PL at ALT=. sites with --include-noalt
+
+    - Fix `-s/-S` combined with --include/--exclude failing on FORMAT expressions
+      with text VCF input. The expression is now always evaluated on all samples,
+      as it already was with BCF input. Unselected samples are still skipped
+      for speed when the expression does not depend on them, e.g. INFO/AF but
+      not AF, see the filtering expressions above
+
+* bcftools +setGT
+
+    - Fix selection of partially missing genotypes (#2625)
+
+    - Fix `-n X` (set to the major allele by FORMAT/AD) reading out of bounds
+      when the first AD value is missing
+
+* bcftools stats
+
+    - Sites with missing INFO/DP were counted in the lowest bin of the site
+      depth distribution, now they are skipped
+
+* bcftools +trio-dnm3
+
+    - Set FORMAT/VAF to missing when FORMAT/AD is incomplete, previously missing
+      AD values were included in the sum
+
+* bcftools view
+
+    - Fix `-s/-S` combined with `-g`, which read past the end of the subset
+      genotypes and could select wrong sites, e.g. report hom-ref sites as
+      heterozygous
+
+    - Fix `-s/-S` combined with `-A`, which trimmed alleles using the full
+      header and could fail or produce wrong genotypes
+
+
+## Release 1.25 (27th October 2026)
+
+Changes affecting the whole of bcftools, or multiple commands:
+
+* New option `--progress[=INT]` in `mpileup`, `norm` and `view` to periodically
+  print the current position (CHR:POS) to stderr, indicating how far a long-running
+  command has progressed (#2559)
+
+* Fix allele merging in `norm` and `merge` to preserve symbolic IDs and breakend
+  contig names and respect their case during matching, as required by VCF
+  specification.
+
+* The `-i/-e` filtering expressions
+
+    - Fix negated regular-expression (!~) filtering of string fields, which could
+      incorrectly evaluate to true without testing the pattern (#2609)
+
+Changes affecting specific commands:
+
+* bcftools call
+
+    - To comply with the VCF specification, the INFO/MQ output tag is now declared
+      as Type=Float rather than Type=Integer
+
+    - Fix a segfault occurring when --gvcf is combined with --keep-alts (#2224)
+
+    - Extend the option `-*, --keep-unseen-allele` to keep the <*> or <NON_REF>
+      allele if no other ALT remains (-*), or to keep it at all sites (-**)
+
+* bcftools csq
+
+    - New option `--allow` to selectively relax validation checks (#2584)
+
+    - New option `-F, --format` to extend the consequence annotation with
+      cds_position (position within the coding sequence and CDS length),
+      exon (exon index and the number of exons), and exon_position (position
+      within the exon and the exon length)
+
+    - Fix a segfault caused by incorrect handling of symbolic ALT alleles.
+      Support symbolic alleles at multiallelic sites.
+
+* bcftools consensus
+
+    - Fix -M masking of symbolic deletions and mixed multiallelic sites,
+      including out-of-bounds accesses with overlapping variants and at
+      FASTA region boundaries.
+
+    - Fix REF span handling when applying sequence alleles at sites where
+      INFO/END describes a longer symbolic allele.
+
+* bcftools +fill-tags
+
+    - Add two tags to annotate variant sequence context:
+
+        INFO/CTX .. k-nt reference context centered at POS
+        INFO/CpG .. CpG change relative to REF considering all ALTs;
+                        C=created, D=destroyed, B=both; N=CpG present and unchanged
+
+    - Fix a bug where any sample of one or two characters is rejected (#1931, #1933)
+
+* bcftools index
+
+    - Make `--nrecords` with non-standard file extensions (#2588)
+
+* bcftools +mendelian
+
+    - Support sites with more than 64 alleles (#2603)
+
+* bcftools mpileup
+
+    - Fix INFO/MQBZ, BQBZ, RPBZ, SCBZ, MQSBZ and NMBZ at sites where more than 1290
+      reads share one quality or position bin, reachable at a single deep site or across
+      the samples of a multi-sample call. The Mann-Whitney U tie correction was
+      accumulated in 32-bit int and overflowed, which shrank the Z scores towards zero.
+
+* bcftools norm
+
+    - Left-align <DUP> allele no matter which of INFO/SVLEN or INFO/END is present
+
+    - Skip records whose alleles cannot safely be realigned together (#2605)
+
+    - Realign long indels in linear time (#2604)
+
+    - Recalculate INFO/AN,AC from genotype fields unless the new option `--no-update`
+      is given (#2137, #548).
+
+    - Extend the `-c, --check-ref` option for explicit control of output case,
+      report the number of records changed (#2606)
+
+    - Make `-d exact` consistent for sequence alleles differing only in case.
+
+    - Fix incorrect allele mappings and associated annotations when atomizing (`-a`)
+      multiallelic records after a compound variant (#2607)
+
+* bcftools +prune
+
+    - Fix a serious bug in estimating AF from genotypes when --AF-tag is not given.
+      The code used a wrong denomitator (#2449)
+
+* bcftools reheader
+
+    - Better error reporting on invalid --samples file, don't segfault (#2538)
+
+    - Avoid segfault and print an informative message when attempting writing
+      to a non-existent directory (#2311)
+
+* bcftools sort
+
+    - Add --threads and, in --verbose 4 mode or higher, print elapsed time
+
+    - Fix assertion failures and coordinate truncation when sorting VCF records with
+      positions beyond the signed 32-bit range. Also fix detection of temporary-file
+      read/write errors (#2043)
+
+
+
+## Release 1.24 (9th July 2026)
+
+
+Changes affecting the whole of bcftools, or multiple commands:
+
+* Calculation of MAC and MAF in `-i/-e` filtering expressions
+
+    - Minor allele count and minor allele frequency were calculated
+      incorrectly at multiallelic sites.
+
+Changes affecting specific commands:
+
+* bcftools +af-dist
+
+    - New `-s, --samples` to print per-sample HWE probability, geometric mean
+
+* bcftools annotate
+
+    - Fix a bug in annotation renaming via `--rename-annots` and `-c NEW:=OLD`,
+      where renaming INFO/TAG would simultaneously rename also FORMAT/TAG (#2489)
+
+    - Allow annotation of Number=A,R INFO tags from tab-delimited files when alleles
+      are split across multiple records.
+
+* bcftools cnv
+
+    - Fix off-by-one error in reporting HMM qualities
+
+* bcftools convert
+
+    - Make --gvcf2vcf work around malformed gVCF records where INFO/END overlaps
+      the next record
+
+* bcftools csq
+
+    - Fix a start_lost issue in haplotype mode: suppress formatting of amino-acid changes
+      of variants that follow on the same haplotype, but still print DNA changes (#2543)
+
+    - Add a new -G, --greedy option which forces the program to check intronic
+      consequences after feature hits (#2548)
+
+* bcftools +fill-tags
+
+    - Fix custom functions to use rounding instead of truncation when converting to
+      integer, so that -t 'MAC:1=float(MAF*AN)' and -t 'MAC:1=int(MAF*AN)' return
+      consistent values.
+
+    - Support per-population annotation for embedded functions, such as in
+      -t 'MAC:1=int(MAF*AN)' -S groups.txt (#2514)
+
+* bcftools +mendelian2
+
+    - Number of fixes and improvements, including a fix in assigning 1X vs 2X
+      inheritance rules with -p (#2545)
+
+* bcftools merge
+
+    - Fixes in memory access with localized alleles, it could result in printing
+      printing trailing garbage in localized FORMAT fields (#2520)
+
+    - Add new `-m exact` mode to merge only records with the exact same alleles
+      (#2498)
+
+* bcftools mpileup
+
+    - Remove unused experimental INFO/MIN_PL_SUM annotation
+
+    - Add new FORMAT/QM annotation, to be used with the new `bcftools +trio-dnm3 --use-ALM` model.
+
+* bcftools norm
+
+    - Fix a bug in splitting Type=String FORMAT fields via -a and -m (#2476)
+
+    - Fix erroneous INFO/END recalculation of symbolic alleles (#2500).
+
+    - Added `--no-realign[=NUM]` to skip realignment during normalization; when NUM is given,
+      only events longer than NUM bp are skipped. This deprecates the option `--do-not-normalize`
+      (equivalent to `--no-realign=0`). See also #2500.
+
+    - Convert ambiguous IUPAC bases to their lexicographically first concrete base, as required by
+      the VCF specification (#2551)
+
+* bcftools +prune
+
+    - When pruning by window length in base pairs, one out-of-window record would
+      be incorrectly accessed. Not only this by-one error would calculate LD in
+      unwanted pair of records, it also led to unexpected behavior when the first
+      out-of-window record would change by filtering (#2475)
+
+* bcftools roh
+
+    - Fix off-by-one error in reporting HMM qualities
+
+* bcftools +split-vep
+
+    - Add support for SnpEff output, add a new option --csq-field, --consequence-field
+      which allows to override the default consequence field name 'Consequence' (#2566)
+
+    - Stop converting consequence severity to lower case
+
+* bcftools stats
+
+    - Fix per-sample stats when samples provided in different order via -s/-S (#2534)
+
+* bcftools +tag2tag
+
+    - Make the advertised default for `-t, --threshold` match the implementation:
+      0, not 0.1. Also clarify that the value is the maximum allowed GP error
+      (`call if GP >= 1 - FLOAT`), not a minimum GP threshold (#2564)
+
+* bcftools +trio-dnm3
+
+    - Add a new TrioDNM model and make it the new default. To prevent confusion, the
+      old +trio-dnm2 plugin was removed and replaced with +trio-dnm3. The original
+      +trio-dnm3 model can be run as
+
+        bcftools +trio-dnm3 --use-ALM
+
+* bcftools view
+
+    - Fix the -v/V, --types/--exclude-types option to work with ref and extend
+      for all types supported by htslib: snps,indels,mnps,ref,bnd,other,overlap
+      (#2567)
+
+
+## Release 1.23.1 (18th March 2026)
+
+Changes affecting the whole of bcftools, or multiple commands:
+
+* This release bundles HTSlib 1.23.1, which includes many important
+  bug fixes.  Please see htslib/NEWS for details.
+
+* Fix silent output truncation due to missing checks for read errors in
+  the annotate, cnv, concat, convert, consensus, csq, filter, gtcheck,
+  isec, merge, norm, query and stats commands; and all plugins.  They
+  will now print an error and return a non-zero exit code if an error
+  is encountered when reading input data. (#2503)
+
+
+## Release 1.23 (16th December 2025)
+
+Changes affecting the whole of bcftools, or multiple commands:
+
+* The `-i/-e` filtering expressions and `-f` formatting in `query`
+
+    - Add a new function `smpl_COUNT()/sCOUNT()` which returns the number of elements (#2423)
+
+Changes affecting specific commands:
+
+* bcftools annotate
+
+    - Make dynamic variables read from a tab-delimited annotation file (#2151) work
+      also for regions. For example, while the first command below was functional, the
+      second was not (#2441)
+
+        bcftools annotate -a ann.tsv.gz -c CHROM,POS,-,SCORE,~STR   -i'TAG={STR}' -k in.vcf
+        bcftools annotate -a ann.tsv.gz -c CHROM,BEG,END,SCORE,~STR -i'TAG={STR}' -k in.vcf
+
+
+* bcftools consensus
+
+    - Fix a bug which prevented reading fasta files containing empty lines in their entirety (#2424)
+
+    - Fix a bug which causes `--absent` miss some absent positions
+
+* bcftools csq
+
+    - Add support for complex substitutions, such as AC>TAA
+
+* bcftools +fill-tags
+
+    - Fix header formatting error for INFO/F_MISSING which must be Number=1 (#2442)
+
+    - Make `-t 'F_MISSING'` work with `-S groups.txt` (#2447)
+
+* bcftools gtcheck
+
+    - The program is now able to process gVCF blocks. Newly, monoallelic sites are excluded only
+      when the site is monoallelic in both query and genotype file. The new option --keep-refs
+      allows to always include monoallelic sites.
+
+    - Fix an error in parsing -i/-e command line options where the `qry:` and `gt:` prefix was
+      not stripped (#2432)
+
+* bcftools mpileup
+
+    - Make `-d, --max-depth 0` set the depth to unlimited (#2435)
+
+* bcftools norm
+
+    - Make the -i/-e filtering option work for all options, such as line merging and
+      duplication removal (#2415)
+
+* bcftools query
+
+    - Numerical functions, such as SUM(INFO/DP), would previously return the value 0 when
+      executed on missing values. This was incorrect, newly a missing value is printed.
+
+* bcftools reheader
+
+    - Add options `--samples-list` and `--samples-file` to allow renaming samples from a list of
+      samples on command line, rather than from a file of sample names (#2383)
+
+* bcftools +split-vep
+
+    - Fix the option `-A, --all-fields`, it was not working properly and could lead to a segfault (#2473)
+
+
+## Release 1.22 (30th May 2025)
+
+
+Changes affecting the whole of bcftools, or multiple commands:
+
+* Add support for matching lines by ID via the --pair-logic and --collapse options (#1739)
+
+* The -i/-e filtering expressions
+
+    - The expressions now properly match the regex negation of missing values, e.g. -i 'TAG!~"\."' (#2355)
+
+    - Added support for Fisher's exact test
+
+* Add the option `-v, --verbosity INT` to all bcftools commands and plugins. Verbosity values
+  bigger than 3 are passed to the underlying HTSlib library so that the user can investigate
+  network issues and other problems occurring at the library level.
+
+Changes affecting specific commands:
+
+* bcftools annotate
+
+    - Fix Number in the header definition of transferred FILTER and ID tags (#2335)
+
+* bcftools call
+
+    - The `-s, --samples` option was not working properly, now also supporting
+      sample negation as advertised in the manual page, e.g. `-s ^sample1,sample2`
+      to include all samples but sample1 and sample2 (#2380)
+
+* bcftools consensus
+
+    - Preserve entire missing gVCF blocks with --missing (#2350)
+
+    - Fixed a bug, the `-S, --samples-file` option is no longer ignored (#2398)
+
+* bcftools convert
+
+    - The command `convert --gvcf2vcf` was not filling the REF allele when BCF was output (#243)
+
+* bcftools csq
+
+    - Check the input GFF for features outside transcript boundaries and extend the transcript
+      to contain the feature fully (#2323)
+
+    - Add experimental support for alternative genetic code tables, accessible via
+      a new option `-C, --genetic-code` (#2368)
+
+    - Change in the `--unify-chr-names` option, no automatic sequence name modification
+      is attempted anymore, the prefixes to trim must be given explicitly. For example,
+      if run with `--unify-chr-names chr,Chromosome,-`, the program will trim the "chr"
+      prefix in the VCF, "Chromosome" in the GFF, leaving the fasta unchanged (#2378)
+
+* bcftools +fill-tags
+
+    - Thanks to the extension of filtering expressions with Fisher's exact test, the plugin
+      can now be used to add FT annotation (#1582)
+
+* bcftools merge
+
+    - Preserve phasing in half-missing genotypes (#2331)
+
+    - The option `--merge none` is expected to create no new multiallelic sites, but it should
+      allow to merge, say, A>C with A>C,AT (#2333)
+
+    - Make `--merge both` work with indel-only records; for example, the multiallelic
+      site G>GT,T should be merged with G>GT (#2339)
+
+    - Do not merge symbolic alleles unless they have not just the same type, eg. <DEL>,
+      but also length, i.e the INFO/END coordinate (#2362)
+
+    - Fix a bug where an incorrectly formatted gVCF file with overlapping blocks would trigger
+      an infinite loop in the program (#2410)
+
+* bcftools mpileup
+
+    - The -r/-R option newly merge overlapping regions, preventing the output of duplicate sites
+
+* bcftools norm
+
+    - Print the number of removed duplicate sites in the final statistics (#2346)
+
+    - Preserve the original alleles in `--old-rec-tag` when `--check-ref s` requested (#2357)
+
+    - Print a warning when INFO/SVLEN is not defined as Number=A (#2371)
+
+* plot-vcfstats
+
+    - Make the option `-s, --sample-names` functional again (#2353)
+
+* bcftools +prune
+
+    - New option to remove or annotate clusters of sites within a window
+
+* bcftools query
+
+    - The functions used in -i/-e filtering expressions (such as SUM, MEDIAN, etc) can be
+      now used in formatting expressions (#2271).
+      If the VCF contains INFO/AD and FORMAT/AD, try:
+
+        bcftools query test.vcf -f '%CHROM:%POS \t [ %AD]  \t [ %sSUM(FMT/AD)]'
+        bcftools query test.vcf -f '%CHROM:%POS \t [ %AD]  \t [ %SUM(FMT/AD)]'
+        bcftools query test.vcf -f '%CHROM:%POS \t [ %AD]  \t   %SUM(FMT/AD)'
+        bcftools query test.vcf -f '%CHROM:%POS \t [ %AD]  \t   %SUM(INFO/AD)'
+
+    - Make it possible to refer to the ID column from the FORMAT expression (#2337)
+
+        bcftools query test.vcf -f 'ID=%ID  ID=[ %/ID]  vs  FMT_ID=[ %ID]'
+
+* bcftools roh
+
+    - New visualization tool misc/roh-viz, see below
+
+* bcftools +setGT
+
+    - Support for setting missing genotypes with arbitrary ploidy via `-n c:./.` (#2303)
+
+* bcftools +split-vep
+
+    - The `-s, --select` option was extended to print only one consequence. Previously it
+      was possible to select a single transcript (e.g., the one with the worst consequence),
+      and it was possible to filter by consequence severity (e.g., missing or worse),
+      but in some cases multiple consequences are reported within a single transcript
+      (e.g., start_lost&splice_region). The extended option allows to print the worst
+      part, for example as
+
+        --select primary:missense+:worst
+
+* bcftools +trio-dnm2
+
+    - Fix a problem with --strictly-novel option which would neglect the presence of the apparent de novo
+      allele in the father for male offspring
+
+    - Fix a problem with uncallsed mosaic chrX variants in males
+
+* roh-viz
+
+    - HTML/JavaScript visualization of bcftools/roh output and homozygosity rate.
+
+* bcftools +vrfs
+
+    - New experimental plugin for scoring variants and assess site noisiness (variant read frequency profiles)
+      from a large number of unaffected parental samples
+
+
+## Release 1.21 (12th September 2024)
+
+Changes affecting the whole of bcftools, or multiple commands:
+
+* Support multiple semicolon-separated strings when filtering by ID using -i/-e (#2190).
+  For example, `-i 'ID="rs123"'` now correctly matches `rs123;rs456`
+
+* The filtering expression ILEN can be positive (insertion), negative (deletion), zero
+  (balanced substitutions), or set to missing value (symbolic alleles).
+
 * bcftools query
 * bcftools +split-vep
 
@@ -23,6 +659,52 @@ Changes affecting specific commands:
         bcftools annotate -a ann.tsv.gz -c CHROM,POS,REF,ALT,SCORE,~STR -i'TAG={STR}' -k in.vcf
         bcftools annotate -a ann.tsv.gz -c CHROM,POS,-,-,SCORE,~STR     -i'TAG={STR}' -k in.vcf
 
+    - When adding Type=String annotations from a tab-delimited file, encode characters with
+      special meaning using percent encoding (';', '=' in INFO and ':' in FORMAT) (#2202)
+
+* bcftools consensus
+
+    - Allow to apply a reference allele which overlaps a previous deletion, there is no
+      need to complain about overlapping alleles in such case
+
+    - Fix a bug which required `-s -` to be present even when there were no samples in the VCF
+      (#2260)
+
+* bcftools csq
+
+    - Fix a rare bug where indel combined with a substitution ending at exon boundary is
+      incorrectly predicted to have 'inframe' rather than 'frameshift' consequence (#2212)
+
+* bcftools gtcheck
+
+    - Fix a segfault with --no-HWE-prob. The bug was introduced with the output format change in
+      1.19 which replaced the DC section with DCv2 (#2180)
+
+    - The number of matching genotypes in the DCv2 output was not calculated correctly with
+      non-zero `-E, --error-probability`. Consequently, also the average HWE score was incorrect.
+      The main output, the discordance score, was not affected by the bug
+
+* bcftools +mendelian2
+
+    - Include the number of good cases where at least one of the trio genotypes has an alternate
+      allele (#2204)
+
+    - Fix the error message which would report the wrong sample when non-existent sample is given.
+      Note that bug only affected the error message, the program otherwise assigns the family
+      members correctly (#2242)
+
+* bcftools merge
+
+    - Fix a severe bug in merging of FORMAT fields with Number=R and Number=A values. For example,
+      rows with high-coverage FORMAT/AD values (bigger or equal to 128) could have been assigned
+      to incorrect samples. The bug was introduced in version 1.19. For details see #2244.
+
+* bcftools mpileup
+
+    - Return non-zero error code when the input BAM/CRAM file is truncated (#2177)
+
+    - Add FORMAT/AD annotation by default, disable with `-a -AD`
+
 * bcftools norm
 
     - Support realignment of symbolic <DUP.*> alleles, similarly to <DEL.*> added previously
@@ -30,6 +712,40 @@ Changes affecting specific commands:
 
     - Fix in reporting reference allele genotypes with `--multi-overlaps .` (#2160)
 
+    - Support of duplicate removal of symbolic alleles of the same type but different SVLEN (#2182)
+
+    - New `-S, --sort` switch to optionally sort output records by allele (#1484)
+
+    - Add the `-i/-e` filtering options to select records for normalization. Note duplicate
+      removal ignores this option.
+
+    - Fix a bug where `--atomize` would not fill GT alleles for atomized SNVs followed by
+      an indel (#2239)
+
+* bcftools +remove-overlaps
+
+    - Revamp the program to allow greater flexibility, with the following new options:
+
+            -M, --mark-tag TAG   Mark -m sites with INFO/TAG
+            -m, --mark EXPR      Mark (if also -M is present) or remove sites [overlap]
+                                    dup       .. all overlapping sites
+                                    overlap   .. overlapping sites
+                                    min(QUAL) .. mark sites with lowest QUAL until overlaps are resolved
+                --missing EXPR   Value to use for missing tags with -m 'min(QUAL)'
+                                    0   .. the default
+                                    DP  .. heuristics, scale maximum QUAL value proportionally to INFO/DP
+                --reverse        Apply the reverse logic, for example preserve duplicates instead of removing
+            -O, --output-type t  t: plain list of sites (chr,pos), tz: compressed list
+
+* bcftools +tag2tag
+
+    - The conversions --LXX-to-XX, --XX-to-LXX were working but specific cases such as --LAD-to-AD were not.
+
+    - Print more informative error message when source tag type violiates VCF specification
+
+* bcftools +trio-dnm2
+
+    - Better handling of the --strictly-novel functionality, especically with respect to chrX inheritance
 
 
 ## Release 1.20 (15th April 2024)
@@ -375,7 +1091,7 @@ Changes affecting the whole of bcftools, or multiple commands:
 
 * The -i/-e filtering expressions
 
-    - Error checks were added to prevent incorrect use of vector arithmetics. For example,
+    - Error checks were added to prevent incorrect use of vector arithmetic. For example,
       when evaluating the sum of two vectors A and B, the resulting vector could contain
       nonsense values when the input vectors were not of the same length. The fix introduces
       the following logic:
@@ -750,7 +1466,7 @@ Changes affecting specific commands:
       annotating from a tab-delimited text file, this feature can be invoked
       by using `-c INFO/END`.
 
-    - add a new '.' modifier to control wheter missing values should be carried
+    - add a new '.' modifier to control whether missing values should be carried
       over from a tab-delimited file or not. For example:
 
          -c TAG .. adds TAG if the source value is not missing. If TAG
@@ -1102,7 +1818,7 @@ Changes affecting specific commands:
 
 * bcftools csq:
 
-    - Fix a bug wich caused incorrect FORMAT/BCSQ formatting at sites with too
+    - Fix a bug which caused incorrect FORMAT/BCSQ formatting at sites with too
       many per-sample consequences
 
     - Fix a bug which incorrectly handled the --ncsq parameter and could clash
@@ -1819,7 +2535,7 @@ Updates, improvements and bugfixes for many other commands:
 
 * `roh`: Now possible to process multiple samples at once. This allows
   considerable speedups for files with thousands of samples where the cost of
-  HMM is neglibible compared to I/O and decompressing. In order to fit tens of
+  HMM is negligible compared to I/O and decompressing. In order to fit tens of
   thousands samples in memory, a sliding HMM can be used (new `--buffer-size`
   option). Viterbi training now uses Baum-Welch algorithm, and works much
   better. Support for gVCFs or FORMAT/PL tags. Added `-o, output` and

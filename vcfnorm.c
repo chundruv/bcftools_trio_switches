@@ -1,6 +1,6 @@
 /*  vcfnorm.c -- Left-align and normalize indels.
 
-    Copyright (C) 2013-2024 Genome Research Ltd.
+    Copyright (C) 2013-2026 Genome Research Ltd.
 
     Author: Petr Danecek <pd3@sanger.ac.uk>
 
@@ -30,10 +30,12 @@ THE SOFTWARE.  */
 #include <ctype.h>
 #include <string.h>
 #include <errno.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <inttypes.h>
 #include <htslib/vcf.h>
+#include <htslib/vcfutils.h>
 #include <htslib/synced_bcf_reader.h>
 #include <htslib/faidx.h>
 #include <htslib/khash_str2int.h>
@@ -42,14 +44,25 @@ THE SOFTWARE.  */
 #include "abuf.h"
 #include "gff.h"
 #include "regidx.h"
+#include "filter.h"
+
+#define UPDATE_AC (1<<0)
+#define UPDATE_AN (1<<1)
+#define UPDATE_ALL (~0u)
 
 #define CHECK_REF_EXIT 1
 #define CHECK_REF_WARN 2
 #define CHECK_REF_SKIP 4
 #define CHECK_REF_FIX  8
 
+enum { ALLELE_CASE_KEEP, ALLELE_CASE_FASTA, ALLELE_CASE_UPPER };
+
 #define MROWS_SPLIT 1
-#define MROWS_MERGE  2
+#define MROWS_MERGE 2
+
+// Logic of the filters: include or exclude sites which match the filters?
+#define FLT_INCLUDE 1
+#define FLT_EXCLUDE 2
 
 // for -m+, mapping from allele indexes of a single input record
 // to allele indexes of output record
@@ -64,7 +77,7 @@ typedef struct
 {
     int n;  // number of alleles
     char *ref, *alt;
-    void *hash;
+    void *hash; // str2int hash
 }
 cmpals1_t;
 
@@ -77,9 +90,17 @@ cmpals_t;
 
 typedef struct
 {
+    bcf1_t *rec;
+    int pass;
+}
+line_t;
+
+typedef struct
+{
     char *tseq, *seq;
     int mseq;
-    bcf1_t **lines, **tmp_lines, **mrows, *mrow_out;
+    bcf1_t  **tmp_lines, **mrows, *mrow_out;
+    line_t *lines;
     int ntmp_lines, mtmp_lines, nmrows, mmrows, mrows_first;
     map_t *maps;     // mrow map for each buffered record
     char **als;
@@ -88,43 +109,101 @@ typedef struct
     int32_t *int32_arr;
     int ntmp_arr1, ntmp_arr2, nint32_arr;
     kstring_t *tmp_str;
-    kstring_t *tmp_als, *tmp_sym, tmp_kstr;
+    kstring_t *tmp_als, *tmp_sym, tmp_kstr, old_rec_tag_kstr;
     int ntmp_als, ntmp_sym;
     rbuf_t rbuf;
     int buf_win;            // maximum distance between two records to consider
-    int aln_win;            // the realignment window size (maximum repeat size)
+    int aln_win;            // initial reference fetch size for left alignment; padding size for right alignment
     bcf_srs_t *files;       // using the synced reader only for -r option
     bcf_hdr_t *hdr, *out_hdr;
     cmpals_t cmpals_in, cmpals_out;
     faidx_t *fai;
-    struct { int tot, set, swap; } nref;
+    struct { uint64_t tot, set, swap; } nref;
     char **argv, *output_fname, *ref_fname, *vcf_fname, *region, *targets;
-    int argc, rmdup, output_type, n_threads, check_ref, strict_filter, do_indels, clevel;
-    int nchanged, nskipped, nsplit, njoined, ntotal, mrows_op, mrows_collapse, parsimonious;
+    uint32_t do_realign, update_tags;
+    int argc, rmdup, output_type, n_threads, check_ref, strict_filter, clevel;
+    int allele_case;
+    uint64_t ncase_changed;
+    char *no_update_str;
+    uint64_t nchanged, nskipped, nsplit, njoined, ntotal, nfilter, nrmdup, mrows_op, mrows_collapse, parsimonious;
     int record_cmd_line, force, force_warned, keep_sum_ad;
+    progress_t *progress;
     abuf_t *abuf;
-    abuf_opt_t atomize;
+    abuf_opt_t abuf_mode;
+    int snvs_only;
     int use_star_allele, ma_use_ref_allele;
     char *old_rec_tag;
     htsFile *out;
     char *index_fn;
-    int write_index, gff_verbosity;
+    int write_index, verbose;
     int right_align;
     char *gff_fname;
     gff_t *gff;
     regidx_t *idx_tscript;
     regitr_t *itr_tscript;
+    int (*cmp_func)(const void *aptr, const void *bptr);
+    char *filter_str;
+    int filter_logic;   // include or exclude sites which match the filters? One of FLT_INCLUDE/FLT_EXCLUDE
+    int filter_pass;
+    filter_t *filter;
 }
 args_t;
 
+static void old_rec_tag_init(args_t *args, bcf1_t *line)
+{
+    if ( !args->old_rec_tag ) return;
+
+    args->old_rec_tag_kstr.l = 0;
+    ksprintf(&args->old_rec_tag_kstr,"%s|%"PRIhts_pos"|%s|",bcf_seqname(args->hdr,line),line->pos+1,line->d.allele[0]);
+    int i;
+    for (i=1; i<line->n_allele; i++)
+    {
+        kputs(line->d.allele[i],&args->old_rec_tag_kstr);
+        if ( i+1<line->n_allele ) kputc(',',&args->old_rec_tag_kstr);
+    }
+}
+static void old_rec_tag_set(args_t *args, bcf1_t *line, int ialt)
+{
+    if ( !args->old_rec_tag || !args->old_rec_tag_kstr.l ) return;
+
+    // only update if the tag is not present already, there can be multiple normalization steps
+    int i, id = bcf_hdr_id2int(args->out_hdr, BCF_DT_ID, args->old_rec_tag);
+    bcf_unpack(line, BCF_UN_INFO);
+    for (i=0; i<line->n_info; i++)
+    {
+        bcf_info_t *inf = &line->d.info[i];
+        if ( inf && inf->key == id ) return;
+    }
+
+    if ( ialt>0 )
+    {
+        kputc('|',&args->old_rec_tag_kstr);
+        kputw(ialt,&args->old_rec_tag_kstr);
+    }
+    if ( (bcf_update_info_string(args->out_hdr, line, args->old_rec_tag, args->old_rec_tag_kstr.s))!=0 )
+            error("An error occurred while updating INFO/%s\n",args->old_rec_tag);
+    args->old_rec_tag_kstr.l = 0;
+}
+
+static inline int is_sequence_allele(const char *a)
+{
+    if ( !a || !a[0] ) return 0;
+
+    if ( a[0]=='<' ) return 0;                          // symbolic allele
+    if ( (a[0]=='.' || a[0]=='*') && !a[1] ) return 0;  // missing or spanning deletion
+    if ( strchr(a,'[') || strchr(a,']') ) return 0;     // breakend
+
+    return 1;
+}
 static inline int replace_iupac_codes(char *seq, int nseq)
 {
-    // Replace ambiguity codes with N for now, it awaits to be seen what the VCF spec codifies in the end
+    // Replace IUPAC ambiguity codes with the lexicographically first base
     int i, n = 0;
     for (i=0; i<nseq; i++)
     {
-        char c = toupper(seq[i]);
-        if ( c!='A' && c!='C' && c!='G' && c!='T' && c!='N' ) { seq[i] = 'N'; n++; }
+        unsigned char c = iupac2first((unsigned char)seq[i]);
+        if ( !c ) continue;     // Do not silently turn '*', '.', breakend characters, etc. into '\0'
+        if ( ((unsigned char)seq[i])!=c ) { seq[i] = c; n++; }
     }
     return n;
 }
@@ -133,119 +212,229 @@ static inline int has_non_acgtn(char *seq, int nseq)
     char *end = seq + nseq;
     while ( *seq && seq<end )
     {
-        char c = toupper(*seq);
-        if ( c!='A' && c!='C' && c!='G' && c!='T' && c!='N' ) return 1;
+        unsigned char c = iupac2first((unsigned char)*seq);
+        if ( ((unsigned char)*seq)!=c ) return 1;
         seq++;
     }
     return 0;
 }
-
-static void seq_to_upper(char *seq, int len)
+// Change sequence case, preserving symbolic IDs and breakend mate coordinates
+// Return 1 if any character changed, 0 otherwise.
+static int set_sequence_case(char *s, int lower)
 {
-    int i;
-    if ( len )
-        for (i=0; i<len; i++) seq[i] = nt_to_upper(seq[i]);
+    if ( s[0]=='<' ) return 0;    // symbolic allele
+    int changed = 0, in_mate = 0;
+    for (; *s; s++)
+    {
+        if ( *s=='[' || *s==']' )
+        {
+            in_mate = !in_mate;
+            continue;
+        }
+        if ( in_mate ) continue;
+        unsigned char base = (unsigned char)*s;
+        char c = lower ? tolower(base) : toupper(base);
+        if ( *s!=c ) { *s = c; changed = 1; }
+    }
+    return changed;
+}
+// Apply the requested case. This does not repair mismatching bases or replace IUPAC codes
+static int set_allele_case(args_t *args, bcf1_t *line)
+{
+    if ( args->allele_case==ALLELE_CASE_KEEP ) return 0;
+    bcf_unpack(line, BCF_UN_STR);
+    int changed = 0;
+    if ( args->allele_case==ALLELE_CASE_UPPER )
+    {
+        int i;
+        for (i=0; i<line->n_allele; i++)
+            changed |= set_sequence_case(line->d.allele[i],0);
+    }
     else
-        for (i=0; seq[i]; i++) seq[i] = nt_to_upper(seq[i]);
+    {
+        char *s = line->d.allele[0];
+        if ( !is_sequence_allele(s) ) return 0;
+        size_t i, len = strlen(s);
+        hts_pos_t nref;
+        const char *chr = bcf_seqname(args->hdr,line);
+        char *ref = faidx_fetch_seq64(args->fai, chr, line->pos, line->pos+(hts_pos_t)len-1, &nref);
+        if ( !ref || nref!=(hts_pos_t)len )
+            error("Could not fetch REF sequence at %s:%"PRIhts_pos"\n", chr,line->pos+1);
+        for (i=0; i<len; i++)
+        {
+            unsigned char base = (unsigned char)s[i];
+            char c = islower((unsigned char)ref[i]) ? tolower(base) : toupper(base);
+            if ( s[i]!=c ) { s[i] = c; changed = 1; }
+        }
+        // Inserted sequence has no reference coordinates: use the anchor case.
+        int ial, lower = islower((unsigned char)ref[0]);
+        for (ial=1; ial<line->n_allele; ial++)
+            changed |= set_sequence_case(line->d.allele[ial],lower);
+        free(ref);
+    }
+    if ( changed )
+    {
+        // Reserialize the changed alleles without changing an SV/gVCF span.
+        hts_pos_t rlen = line->rlen;
+        if ( bcf_update_alleles(args->out_hdr,line, (const char **)line->d.allele,line->n_allele)<0 )
+            error("Could not update alleles at %s:%"PRIhts_pos"\n", bcf_seqname(args->hdr,line),line->pos+1);
+        line->rlen = rlen;
+    }
+    return changed;
 }
 
-static void fix_ref(args_t *args, bcf1_t *line)
+
+
+
+// returns 0 when no fix was needed, 1 otherwise
+//
+// the structure is:
+//  - fetch REF length from FASTA
+//  - normalize IUPAC in FASTA copy
+//  - normalize IUPAC in ordinary VCF alleles
+//  - if REF matches, update only if IUPAC changed something
+//  - resolve REF/ALT N placeholders before swap detection
+//  - if REF now matches, update and return
+//  - try conservative same-length REF/ALT swap
+//  - otherwise set REF from FASTA and propagate copied REF bases into ALT
+//
+static int fix_ref(args_t *args, bcf1_t *line)
 {
     bcf_unpack(line, BCF_UN_STR);
-    int reflen = strlen(line->d.allele[0]);
-    int i,j, maxlen = reflen, len;
-    for (i=1; i<line->n_allele; i++)
-    {
-        int len = strlen(line->d.allele[i]);
-        if ( maxlen < len ) maxlen = len;
-    }
 
-    char *ref = faidx_fetch_seq(args->fai, (char*)bcf_seqname(args->hdr,line), line->pos, line->pos+maxlen-1, &len);
-    if ( !ref ) error("faidx_fetch_seq failed at %s:%"PRId64"\n", bcf_seqname(args->hdr,line),(int64_t) line->pos+1);
-    replace_iupac_codes(ref,len);
+    const char *seqname = bcf_seqname(args->hdr,line);
+    size_t sreflen = strlen(line->d.allele[0]);
+    if ( sreflen > INT_MAX ) error("Error: REF allele too long at %s:%"PRId64"\n", seqname, (int64_t) line->pos+1);
+    int reflen = (int)sreflen;
+    int i, j, len;
+
+    char *ref = faidx_fetch_seq(args->fai, (char*)seqname, line->pos, line->pos+reflen-1, &len);
+    if ( !ref )
+        error("Error: unable to fetch %d bp from the reference sequence at %s:%"PRId64"\n",
+                reflen, seqname, (int64_t) line->pos+1);
+    if ( len != reflen )
+        error("Error: unable to fetch %d bp from the reference sequence at %s:%"PRId64" .. requested %d bp, got %d\n",
+                reflen, seqname, (int64_t)line->pos+1, reflen, len);
 
     args->nref.tot++;
 
-    // is the REF different? If not, we are done
-    if ( !strncasecmp(line->d.allele[0],ref,reflen) ) { free(ref); return; }
+    // Normalize IUPAC codes in the fetched reference copy used for comparison.
+    replace_iupac_codes(ref,len);
+
+    int ret = 0;
+
+    // Normalize ordinary sequence alleles before any early return. Otherwise a
+    // valid REF with an ambiguous ALT would escape unchanged.
+    for (i=0; i<line->n_allele; i++)
+    {
+        if ( !is_sequence_allele(line->d.allele[i]) ) continue;
+        if ( replace_iupac_codes(line->d.allele[i], strlen(line->d.allele[i])) ) ret = 1;
+    }
 
     // is the REF allele missing?
     if ( reflen==1 && line->d.allele[0][0]=='.' )
     {
         line->d.allele[0][0] = ref[0];
         args->nref.set++;
+        bcf_update_alleles(args->out_hdr,line,(const char**)line->d.allele,line->n_allele);
         free(ref);
-        bcf_update_alleles(args->out_hdr,line,(const char**)line->d.allele,line->n_allele);
-        return;
+        return 1;
     }
 
-    // does REF or ALT contain non-standard bases?
-    int has_non_acgtn = 0;
-    for (i=0; i<line->n_allele; i++)
+    // If the REF already matches, only the IUPAC cleanup above may need writing.
+    if ( !strncasecmp(line->d.allele[0],ref,reflen) )
     {
-        if ( line->d.allele[i][0]=='<' ) continue;
-        has_non_acgtn += replace_iupac_codes(line->d.allele[i],strlen(line->d.allele[i]));
-    }
-    if ( has_non_acgtn )
-    {
-        args->nref.set++;
-        bcf_update_alleles(args->out_hdr,line,(const char**)line->d.allele,line->n_allele);
-        if ( !strncasecmp(line->d.allele[0],ref,reflen) ) { free(ref); return; }
-    }
-
-    // does the REF allele contain N's ?
-    int fix = 0;
-    for (i=0; i<reflen; i++)
-    {
-        if ( line->d.allele[0][i]!='N' ) continue;
-        if ( ref[i]=='N' ) continue;
-        line->d.allele[0][i] = ref[i];
-        fix++;
-        for (j=1; j<line->n_allele; j++)
+        if ( ret )
         {
-            int len = strlen(line->d.allele[j]);
-            if ( len <= i || line->d.allele[j][i]!='N' ) continue;
-            line->d.allele[j][i] = ref[i];
-            fix++;
+            args->nref.set++;
+            bcf_update_alleles(args->out_hdr,line,(const char**)line->d.allele,line->n_allele);
         }
-    }
-    if ( fix )
-    {
-        args->nref.set++;
-        bcf_update_alleles(args->out_hdr,line,(const char**)line->d.allele,line->n_allele);
-        if ( !strncasecmp(line->d.allele[0],ref,reflen) ) { free(ref); return; }
+        free(ref);
+        return ret;
     }
 
-
-    // is it swapped?
-    for (i=1; i<line->n_allele; i++)
+    // Resolve REF N placeholders before deciding whether REF/ALT are swapped.
+    // Only N is treated as unknown here. Other mismatches must be preserved so
+    // genuine REF/ALT swaps can still be detected. After this step, the REF may
+    // now match the FASTA reference, in which case we can update and return.
+    int ref_n_changed = 0;
+    for (j=0; j<reflen; j++)
     {
-        int len = strlen(line->d.allele[i]);
-        if ( !strncasecmp(line->d.allele[i],ref,len) ) break;
-    }
+        if ( line->d.allele[0][j]!='N' && line->d.allele[0][j]!='n' ) continue;
+        if ( ref[j]=='N' || ref[j]=='n' ) continue;
 
-    kstring_t str = {0,0,0};
-    if ( i==line->n_allele )    // none of the alternate alleles matches the reference
-    {
-        args->nref.set++;
-        kputsn(ref,reflen,&str);
+        line->d.allele[0][j] = ref[j];
+        ref_n_changed = 1;
+        ret = 1;
+
         for (i=1; i<line->n_allele; i++)
         {
-            kputc(',',&str);
-            kputs(line->d.allele[i],&str);
+            if ( !is_sequence_allele(line->d.allele[i]) ) continue;
+            int alen = strlen(line->d.allele[i]);
+            if ( alen <= j || (line->d.allele[i][j]!='N' && line->d.allele[i][j]!='n') ) continue;
+            line->d.allele[i][j] = ref[j];
+            ret = 1;
         }
-        bcf_update_alleles_str(args->out_hdr,line,str.s);
+    }
+    if ( ref_n_changed && !strncasecmp(line->d.allele[0],ref,reflen) )
+    {
+        args->nref.set++;
+        bcf_update_alleles(args->out_hdr,line,(const char**)line->d.allele,line->n_allele);
         free(ref);
-        free(str.s);
-        return;
+        return ret;
+    }
+
+    // is REF-ALT simply swapped? Only accept same-length ordinary sequence alleles.
+    // This avoids treating a short ALT as a prefix match to the true reference.
+    int ialt = line->n_allele;
+    for (i=1; i<line->n_allele; i++)
+    {
+        if ( !is_sequence_allele(line->d.allele[i]) ) continue;
+
+        int alen = strlen(line->d.allele[i]);
+        if ( alen != reflen ) continue;
+
+        if ( !strncasecmp(line->d.allele[i], ref, reflen) )
+        {
+            ialt = i;
+            break;
+        }
+    }
+    if ( ialt==line->n_allele )
+    {
+        // None of the alternate alleles gives reliable evidence for a REF/ALT swap.
+        // Set REF from FASTA and make copied REF bases in ALT follow the new REF.
+        char *old_ref = strdup(line->d.allele[0]);
+        if ( !old_ref ) error("Could not allocate memory\n");
+
+        for (i=1; i<line->n_allele; i++)
+        {
+            if ( !is_sequence_allele(line->d.allele[i]) ) continue;
+
+            int alen = strlen(line->d.allele[i]);
+            int n = alen < reflen ? alen : reflen;
+            for (j=0; j<n; j++)
+            {
+                if ( toupper_c(line->d.allele[i][j]) == toupper_c(old_ref[j]) ) line->d.allele[i][j] = ref[j];
+            }
+        }
+        for (j=0; j<reflen; j++) line->d.allele[0][j] = ref[j];
+
+        args->nref.set++;
+        bcf_update_alleles(args->out_hdr,line,(const char**)line->d.allele,line->n_allele);
+
+        free(old_ref);
+        free(ref);
+        return 1;
     }
 
     // one of the alternate alleles matches the reference, assume it's a simple swap
-    kputs(line->d.allele[i],&str);
+    kstring_t str = {0,0,0};
+    kputs(line->d.allele[ialt],&str);
     for (j=1; j<line->n_allele; j++)
     {
         kputc(',',&str);
-        if ( j==i )
+        if ( j==ialt )
             kputs(line->d.allele[0],&str);
         else
             kputs(line->d.allele[j],&str);
@@ -258,27 +447,34 @@ static void fix_ref(args_t *args, bcf1_t *line)
     // swap genotypes
     int ntmp = args->ntmp_arr1 / sizeof(int32_t); // reuse tmp_arr declared as uint8_t
     int ngts = bcf_get_genotypes(args->hdr, line, &args->tmp_arr1, &ntmp);
-    args->ntmp_arr1 = ntmp * sizeof(int32_t);
-    int32_t *gts = (int32_t*) args->tmp_arr1;
     int ni = 0;
-    for (j=0; j<ngts; j++)
+    if ( ngts>0 )
     {
-        if ( gts[j]==bcf_gt_unphased(0) ) { gts[j] = bcf_gt_unphased(i); ni++; }
-        else if ( gts[j]==bcf_gt_phased(0) ) { gts[j] = bcf_gt_phased(i); ni++; }
-        else if ( gts[j]==bcf_gt_unphased(i) ) gts[j] = bcf_gt_unphased(0);
-        else if ( gts[j]==bcf_gt_phased(i) ) gts[j] = bcf_gt_phased(0);
+        args->ntmp_arr1 = ntmp * sizeof(int32_t);
+        int32_t *gts = (int32_t*) args->tmp_arr1;
+        for (j=0; j<ngts; j++)
+        {
+            if ( gts[j]==bcf_gt_unphased(0) ) { gts[j] = bcf_gt_unphased(ialt); ni++; }
+            else if ( gts[j]==bcf_gt_phased(0) ) { gts[j] = bcf_gt_phased(ialt); ni++; }
+            else if ( gts[j]==bcf_gt_unphased(ialt) ) gts[j] = bcf_gt_unphased(0);
+            else if ( gts[j]==bcf_gt_phased(ialt) ) gts[j] = bcf_gt_phased(0);
+        }
+        bcf_update_genotypes(args->out_hdr,line,gts,ngts);
     }
-    bcf_update_genotypes(args->out_hdr,line,gts,ngts);
 
     // update AC
-    int nac = bcf_get_info_int32(args->hdr, line, "AC", &args->tmp_arr1, &ntmp);
-    args->ntmp_arr1 = ntmp * sizeof(int32_t);
-    if ( i <= nac )
+    int nac;
+    if ( (args->update_tags & UPDATE_AC) && (nac=bcf_get_info_int32(args->hdr, line, "AC", &args->tmp_arr1, &ntmp))>0 )
     {
-        int32_t *ac = (int32_t*)args->tmp_arr1;
-        ac[i-1] = ni;
-        bcf_update_info_int32(args->out_hdr, line, "AC", ac, nac);
+        args->ntmp_arr1 = ntmp * sizeof(int32_t);
+        if ( ialt <= nac )
+        {
+            int32_t *ac = (int32_t*)args->tmp_arr1;
+            ac[ialt-1] = ni;
+            bcf_update_info_int32(args->out_hdr, line, "AC", ac, nac);
+        }
     }
+    return 1;
 }
 
 static void fix_dup_alt(args_t *args, bcf1_t *line)
@@ -324,41 +520,11 @@ static void fix_dup_alt(args_t *args, bcf1_t *line)
     if ( changed ) bcf_update_genotypes(args->out_hdr,line,gts,ngts);
 }
 
-static void set_old_rec_tag(args_t *args, bcf1_t *dst, bcf1_t *src, int ialt)
-{
-    if ( !args->old_rec_tag ) return;
-
-    // only update if the tag is not present already, there can be multiple normalization steps
-    int i, id = bcf_hdr_id2int(args->out_hdr, BCF_DT_ID, args->old_rec_tag);
-    bcf_unpack(dst, BCF_UN_INFO);
-    for (i=0; i<dst->n_info; i++)
-    {
-        bcf_info_t *inf = &dst->d.info[i];
-        if ( inf && inf->key == id ) return;
-    }
-
-    args->tmp_kstr.l = 0;
-    ksprintf(&args->tmp_kstr,"%s|%"PRIhts_pos"|%s|",bcf_seqname(args->hdr,src),src->pos+1,src->d.allele[0]);
-    for (i=1; i<src->n_allele; i++)
-    {
-        kputs(src->d.allele[i],&args->tmp_kstr);
-        if ( i+1<src->n_allele ) kputc(',',&args->tmp_kstr);
-    }
-    if ( ialt>0 )
-    {
-        kputc('|',&args->tmp_kstr);
-        kputw(ialt,&args->tmp_kstr);
-    }
-    if ( (bcf_update_info_string(args->out_hdr, dst, args->old_rec_tag, args->tmp_kstr.s))!=0 )
-            error("An error occurred while updating INFO/%s\n",args->old_rec_tag);
-}
-
 static int is_left_align(args_t *args, bcf1_t *line)
 {
     if ( args->right_align ) return 0;
     if ( !args->gff ) return 1;
     const char *chr = bcf_seqname(args->hdr,line);
-    if ( !strncasecmp("chr",chr,3) ) chr += 3;  // strip 'chr' prefix, that's what we requested the GFF reader to do
     if ( !regidx_overlap(args->idx_tscript,chr,line->pos,line->pos+line->rlen, args->itr_tscript) ) return 1;
 
     // if there are two conflicting overlapping transcripts, go with the default left-alignment
@@ -372,12 +538,77 @@ static int is_left_align(args_t *args, bcf1_t *line)
     // either no hit at all (then left-align) or everything was on fwd strand (then right-align)
     return has_fwd ? 0 : 1;
 }
+// Called after common-suffix trimming has emptied at least one allele
+static hts_pos_t realign_left_shift(args_t *args, bcf1_t *line, hts_pos_t pos)
+{
+    kstring_t *als = args->tmp_als;
+    hts_pos_t max_len = 0, nref, shift = 0;
+    int i;
+    for (i=0; i<line->n_allele; i++)
+        if ( max_len < als[i].l ) max_len = als[i].l;
+    hts_pos_t blk = args->aln_win;
+    hts_pos_t max_blk = args->aln_win > 65536 ? args->aln_win : 65536;
+
+    const char *chr = bcf_seqname(args->hdr,line);
+    char *ref = NULL;
+
+    while ( pos - shift > 1 )
+    {
+        hts_pos_t end = pos - shift - 1;
+        hts_pos_t beg = end - blk + 1;
+        if ( beg < 1 ) beg = 1;
+        free(ref);
+        ref = faidx_fetch_seq64(args->fai, chr, beg, end, &nref);
+        if ( !ref || nref!=end-beg+1 ) error("faidx_fetch_seq64 failed at %s:%"PRIhts_pos"\n", chr, beg+1);
+        replace_iupac_codes(ref,nref);
+        hts_pos_t j = nref;
+        while ( j > 0 )
+        {
+            int base = toupper_c(ref[j-1]);
+            for (i=0; i<line->n_allele; i++)
+            {
+                // check if we can left-align pos by one more base, given we already accepted `shift` positions
+                hts_pos_t n = als[i].l;
+                if ( n && toupper_c(als[i].s[n - 1 - shift % n]) != base ) break;   // the last base after `shift` rotations
+            }
+            if ( i!=line->n_allele ) break;     // i-th allele could not be shifted
+            j--;
+            shift++;
+        }
+        if ( j > 0 ) break;
+
+        // The whole block matched; grow up to the fetch-size limit
+        if ( blk < max_blk )
+            blk = blk > max_blk / 2 ? max_blk : 2 * blk;
+    }
+    free(ref);
+
+    hts_pos_t new_pos = pos - shift - 1;
+    hts_pos_t k = shift < max_len ? shift : max_len;    // how much ref is needed for the longest allele
+    ref = faidx_fetch_seq64(args->fai, chr, new_pos, new_pos + k, &nref);
+    if ( !ref || nref!=k+1 ) error("faidx_fetch_seq64 failed at %s:%"PRIhts_pos"\n", chr, new_pos+1);
+    replace_iupac_codes(ref,nref);
+
+    for (i=0; i<line->n_allele; i++)
+    {
+        hts_pos_t n = als[i].l;
+        k = shift < n ? shift : n;
+        if ( ks_resize(&als[i], n + 2) < 0 ) error("Could not allocate %"PRIhts_pos" bytes\n", n + 2);
+        if ( n > k ) memmove(als[i].s + k + 1, als[i].s, n - k);
+        memcpy(als[i].s, ref, k + 1);
+        als[i].l = n + 1;
+        als[i].s[als[i].l] = 0;
+    }
+
+    free(ref);
+    return new_pos;
+}
+
 static hts_pos_t realign_left(args_t *args, bcf1_t *line)
 {
     // trim from right
-    char *ref = NULL;
     int i;
-    hts_pos_t nref=0, new_pos = line->pos;
+    hts_pos_t new_pos = line->pos;
     kstring_t *als = args->tmp_als;
     while (1)
     {
@@ -385,7 +616,7 @@ static hts_pos_t realign_left(args_t *args, bcf1_t *line)
         int min_len = als[0].l;
         for (i=1; i<line->n_allele; i++)
         {
-            if ( toupper(als[0].s[ als[0].l-1 ]) != toupper(als[i].s[ als[i].l-1 ]) ) break;
+            if ( toupper_c(als[0].s[ als[0].l-1 ]) != toupper_c(als[i].s[ als[i].l-1 ]) ) break;
             if ( als[i].l < min_len ) min_len = als[i].l;
         }
         if ( i!=line->n_allele ) break; // there are differences, cannot be trimmed
@@ -398,25 +629,8 @@ static hts_pos_t realign_left(args_t *args, bcf1_t *line)
             if ( !als[i].l ) pad_from_left = 1;
         }
         if ( pad_from_left )
-        {
-            // extend all alleles to the left by aln_win bases (unless close to the chr start).
-            // Extra bases will be trimmed from the left after this loop is done
-            int npad = new_pos >= args->aln_win ? args->aln_win : new_pos;
-            free(ref);
-            ref = faidx_fetch_seq64(args->fai, bcf_seqname(args->hdr,line), new_pos-npad, new_pos-1, &nref);
-            if ( !ref ) error("faidx_fetch_seq64 failed at %s:%"PRId64"\n", bcf_seqname(args->hdr,line), (int64_t) new_pos-npad+1);
-            replace_iupac_codes(ref,nref);
-            for (i=0; i<line->n_allele; i++)
-            {
-                ks_resize(&als[i], als[i].l + npad);
-                if ( als[i].l ) memmove(als[i].s+npad,als[i].s,als[i].l);
-                memcpy(als[i].s,ref,npad);
-                als[i].l += npad;
-            }
-            new_pos -= npad;
-        }
+            return realign_left_shift(args, line, new_pos);
     }
-    free(ref);
 
     // trim from left
     int ntrim_left = 0;
@@ -426,7 +640,7 @@ static hts_pos_t realign_left(args_t *args, bcf1_t *line)
         int min_len = als[0].l - ntrim_left;
         for (i=1; i<line->n_allele; i++)
         {
-            if ( toupper(als[0].s[ntrim_left]) != toupper(als[i].s[ntrim_left]) ) break;
+            if ( toupper_c(als[0].s[ntrim_left]) != toupper_c(als[i].s[ntrim_left]) ) break;
             if ( min_len > als[i].l - ntrim_left ) min_len = als[i].l - ntrim_left;
         }
         if ( i!=line->n_allele || min_len<=1 ) break; // there are differences, cannot be trimmed
@@ -460,7 +674,7 @@ static hts_pos_t realign_right(args_t *args, bcf1_t *line)
         for (i=1; i<line->n_allele; i++)
         {
             if ( als[0].l!=als[i].l ) has_indel = 1;
-            if ( toupper(als[0].s[ntrim_left]) != toupper(als[i].s[ntrim_left]) ) break;
+            if ( toupper_c(als[0].s[ntrim_left]) != toupper_c(als[i].s[ntrim_left]) ) break;
             if ( min_len > als[i].l - ntrim_left ) min_len = als[i].l - ntrim_left;
         }
         if ( i!=line->n_allele ) break; // there are differences, cannot be trimmed further
@@ -469,7 +683,7 @@ static hts_pos_t realign_right(args_t *args, bcf1_t *line)
         if ( min_len<=1 ) // pad from the right
         {
             free(ref);
-            ref = faidx_fetch_seq64(args->fai, bcf_seqname(args->hdr,line), line->pos + npad_right, line->pos + npad_right + args->aln_win, &nref);
+            ref = faidx_fetch_seq64(args->fai, bcf_seqname(args->hdr,line), line->pos + npad_right, line->pos + npad_right + args->aln_win - 1, &nref);
             if ( !ref ) error("faidx_fetch_seq64 failed at %s:%"PRIhts_pos"\n",bcf_seqname(args->hdr,line), new_pos + ntrim_left);
             npad_right += args->aln_win;
             replace_iupac_codes(ref,nref);
@@ -495,7 +709,7 @@ static hts_pos_t realign_right(args_t *args, bcf1_t *line)
         int min_len = als[0].l;
         for (i=1; i<line->n_allele; i++)
         {
-            if ( toupper(als[0].s[ als[0].l-1 ]) != toupper(als[i].s[ als[i].l-1 ]) ) break;
+            if ( toupper_c(als[0].s[ als[0].l-1 ]) != toupper_c(als[i].s[ als[i].l-1 ]) ) break;
             if ( min_len > als[i].l ) min_len = als[i].l;
         }
         if ( i!=line->n_allele || min_len<=1 ) break; // there are differences, cannot be trimmed more
@@ -513,13 +727,13 @@ static hts_pos_t realign_right(args_t *args, bcf1_t *line)
 static int realign(args_t *args, bcf1_t *line)
 {
     bcf_unpack(line, BCF_UN_STR);
+    old_rec_tag_init(args,line);
 
     // Sanity check REF
     int i, nref, reflen = strlen(line->d.allele[0]);
     char *ref = faidx_fetch_seq(args->fai, (char*)args->hdr->id[BCF_DT_CTG][line->rid].key, line->pos, line->pos+reflen-1, &nref);
     if ( !ref ) error("faidx_fetch_seq failed at %s:%"PRId64"\n", args->hdr->id[BCF_DT_CTG][line->rid].key, (int64_t) line->pos+1);
-    seq_to_upper(ref,0);
-    replace_iupac_codes(ref,nref);  // any non-ACGT character in fasta ref is replaced with N
+    replace_iupac_codes(ref,nref);
 
     // does VCF REF contain non-standard bases?
     if ( has_non_acgtn(line->d.allele[0],reflen) )
@@ -552,7 +766,21 @@ static int realign(args_t *args, bcf1_t *line)
         }
         return ERR_OK;
     }
-    if ( bcf_get_variant_types(line)==VCF_BND ) return ERR_SYMBOLIC;   // breakend, not an error
+
+    // Skip records whose alleles cannot safely be realigned together
+    // Note: at the time of writing this, single breakends (.A and A.) are not recognized by htslib,
+    // relying on this being fixed soon: https://github.com/samtools/htslib/issues/2108
+    if ( bcf_has_variant_types(line,VCF_BND,bcf_match_overlap)>0 ) return ERR_SYMBOLIC;
+    if ( bcf_has_variant_types(line,VCF_OVERLAP,bcf_match_overlap)>0 ) return ERR_SPANNING_DELETION;
+    if ( line->n_allele > 2 )
+    {
+        for (i=1; i<line->n_allele; i++)
+        {
+            // Includes gVCF placeholders, classified by HTSlib as VCF_REF
+            if ( line->d.allele[i][0]=='<' ) return ERR_SYMBOLIC;
+        }
+    }
+
 
     // make a copy of each allele for trimming
     hts_expand0(kstring_t,line->n_allele,args->ntmp_als,args->tmp_als); // the actual sequence to realign
@@ -569,10 +797,7 @@ static int realign(args_t *args, bcf1_t *line)
             // TODO: there should be check for symbolic allele length. If too big, perhaps should not attempt realignment
             int32_t sv_len = 0;
             if ( !strncmp("<DEL",line->d.allele[i],4) ) sv_len = -line->rlen;
-            else if ( !strncmp("<DUP",line->d.allele[i],4) )
-            {
-                if ( bcf_get_info_int32(args->hdr,line,"SVLEN",&args->int32_arr,&args->nint32_arr)==1 ) sv_len = args->int32_arr[0];
-            }
+            else if ( !strncmp("<DUP",line->d.allele[i],4) ) sv_len = line->rlen - 1;   // like <DEL>, htslib sets rlen from INFO/END or INFO/SVLEN
             if ( !sv_len ) return ERR_SYMBOLIC;
 
             als[i].l = 0;
@@ -585,8 +810,7 @@ static int realign(args_t *args, bcf1_t *line)
                     reflen = line->rlen;
                     ref = faidx_fetch_seq(args->fai, (char*)args->hdr->id[BCF_DT_CTG][line->rid].key, line->pos, line->pos+reflen-1, &nref);
                     if ( !ref ) error("faidx_fetch_seq failed at %s:%"PRId64"\n", args->hdr->id[BCF_DT_CTG][line->rid].key, (int64_t) line->pos+1);
-                    seq_to_upper(ref,0);
-                    replace_iupac_codes(ref,nref);  // any non-ACGT character in fasta ref is replaced with N
+                    replace_iupac_codes(ref,nref);
                     als[0].l = 0;
                     kputs(ref, &als[0]);
                 }
@@ -598,8 +822,7 @@ static int realign(args_t *args, bcf1_t *line)
                 free(ref);
                 ref = faidx_fetch_seq(args->fai, (char*)args->hdr->id[BCF_DT_CTG][line->rid].key, line->pos, line->pos+sv_len, &nref);
                 if ( !ref ) error("faidx_fetch_seq failed at %s:%"PRId64"\n", args->hdr->id[BCF_DT_CTG][line->rid].key, (int64_t) line->pos+1);
-                seq_to_upper(ref,0);
-                replace_iupac_codes(ref,nref);  // any non-ACGT character in fasta ref is replaced with N
+                replace_iupac_codes(ref,nref);
                 kputs(ref,&als[i]);
             }
             kputs(line->d.allele[i],&sym[i]);   // preserve the symbolic allele string
@@ -618,7 +841,6 @@ static int realign(args_t *args, bcf1_t *line)
 
         als[i].l = 0;
         kputs(line->d.allele[i], &als[i]);
-        seq_to_upper(als[i].s,0);
 
         if ( i>0 && als[i].l==als[0].l && !strcasecmp(als[0].s,als[i].s) ) return ERR_DUP_ALLELE;
     }
@@ -636,16 +858,17 @@ static int realign(args_t *args, bcf1_t *line)
 
     // Have the alleles changed? Consider <DEL> could have expanded the REF allele. In that
     // case it must be trimmed, however the new REF length must reflect the entire length.
-    als[0].s[ als[0].l ] = 0;   // for strcmp to work
+    als[0].s[ als[0].l ] = 0;   // terminate before comparing
     int new_reflen = strlen(als[0].s);
     if ( symbolic_alts )
     {
         als[0].l = 1;
         als[0].s[ als[0].l ] = 0;
+        new_reflen = line->rlen;
     }
     if ( new_pos==line->pos && !strcasecmp(line->d.allele[0],als[0].s) ) return ERR_OK;
 
-    set_old_rec_tag(args, line, line, 0);
+    old_rec_tag_set(args, line, 0);
 
     // Create new block of alleles and update
     args->tmp_kstr.l = 0;
@@ -727,9 +950,12 @@ static void split_info_numeric(args_t *args, bcf1_t *src, bcf_info_t *info, int 
             } \
             if ( args->keep_sum_ad >= 0 && args->keep_sum_ad==info->key ) \
             { \
-                int j; \
-                for (j=1; j<info->len; j++) \
-                    if ( j!=ialt+1 && !(is_missing) && !(is_vector_end) ) vals[0] += vals[j]; \
+                int j = 0; \
+                if ( !(is_missing) && !(is_vector_end) )   /* REF value missing, the sum is unknown */ \
+                { \
+                    for (j=1; j<info->len; j++) \
+                        if ( j!=ialt+1 && !(is_missing) && !(is_vector_end) ) vals[0] += vals[j]; \
+                } \
                 vals[1] = vals[ialt+1]; \
             } \
             else \
@@ -983,12 +1209,16 @@ static void split_format_numeric(args_t *args, bcf1_t *src, bcf_fmt_t *fmt, int 
                 for (i=0; i<nsmpl; i++) \
                 { \
                     dst_vals[0] = src_vals[0]; \
-                    for (j=1; j<nvals; j++) \
+                    int isrc = 0; \
+                    if ( !(is_missing) && !(is_vector_end) )   /* REF value missing, the sum is unknown */ \
                     { \
-                        int isrc = j; \
-                        if ( j!=ialt+1 && !(is_missing) && !(is_vector_end) ) dst_vals[0] += src_vals[j]; \
+                        for (j=1; j<nvals; j++) \
+                        { \
+                            isrc = j; \
+                            if ( j!=ialt+1 && !(is_missing) && !(is_vector_end) ) dst_vals[0] += src_vals[j]; \
+                        } \
                     } \
-                    int isrc = ialt + 1; \
+                    isrc = ialt + 1; \
                     int idst = 1; \
                     if ( is_vector_end ) set_missing; \
                     else dst_vals[idst] = src_vals[isrc]; \
@@ -1069,7 +1299,7 @@ static void split_format_numeric(args_t *args, bcf1_t *src, bcf_fmt_t *fmt, int 
     switch (bcf_hdr_id2type(args->hdr,BCF_HL_FMT,fmt->id))
     {
         case BCF_HT_INT:  BRANCH_NUMERIC(int32, int32_t, src_vals[isrc]==bcf_int32_vector_end, src_vals[isrc]==bcf_int32_missing, dst_vals[idst]=bcf_int32_vector_end, dst_vals[idst]=bcf_int32_missing); break;
-        case BCF_HT_REAL: BRANCH_NUMERIC(float, float, bcf_float_is_vector_end(src_vals[isrc]), bcf_float_is_missing(src_vals[isrc]), bcf_float_set_vector_end(dst_vals[idst]), bcf_float_set_missing(src_vals[idst])); break;
+        case BCF_HT_REAL: BRANCH_NUMERIC(float, float, bcf_float_is_vector_end(src_vals[isrc]), bcf_float_is_missing(src_vals[isrc]), bcf_float_set_vector_end(dst_vals[idst]), bcf_float_set_missing(dst_vals[idst])); break;
     }
     #undef BRANCH_NUMERIC
 }
@@ -1237,6 +1467,7 @@ static void split_multiallelic_to_biallelics(args_t *args, bcf1_t *line)
         if ( !args->tmp_lines[i] ) args->tmp_lines[i] = bcf_init1();
         bcf1_t *dst = args->tmp_lines[i];
         bcf_clear(dst);
+        old_rec_tag_init(args,line);
 
         dst->rid  = line->rid;
         dst->pos  = line->pos;
@@ -1261,7 +1492,7 @@ static void split_multiallelic_to_biallelics(args_t *args, bcf1_t *line)
             else if ( type==BCF_HT_FLAG ) split_info_flag(args, line, info, i, dst);
             else split_info_string(args, line, info, i, dst);
         }
-        set_old_rec_tag(args, dst, line, i + 1); // 1-based indexes
+        old_rec_tag_set(args, dst, i + 1); // 1-based indexes
 
         dst->n_sample = line->n_sample;
         for (j=0; j<line->n_fmt; j++)
@@ -1833,6 +2064,28 @@ static void merge_format_string(args_t *args, bcf1_t **lines, int nlines, bcf_fm
     bcf_update_format_char(args->out_hdr,dst,tag,str.s,str.l);
 }
 
+static void update_an_ac(args_t *args, bcf1_t *dst)
+{
+    if ( !dst->n_sample ) return;
+
+    int update_ac = (args->update_tags & UPDATE_AC) && bcf_get_info(args->out_hdr,dst,"AC")!=NULL ? 1 : 0;
+    int update_an = (args->update_tags & UPDATE_AN) && bcf_get_info(args->out_hdr,dst,"AN")!=NULL ? 1 : 0;
+
+    if ( !update_an && !update_ac ) return;
+
+    hts_expand(uint8_t, dst->n_allele*sizeof(int), args->ntmp_arr1, args->tmp_arr1);
+    int *ac = (int*)args->tmp_arr1;
+    if ( !bcf_calc_ac(args->out_hdr, dst, ac, BCF_UN_FMT) ) return;
+
+    if ( update_an )
+    {
+        int32_t i, an = 0;
+        for (i=0; i<dst->n_allele; i++) an += ac[i];
+        if ( bcf_update_info_int32(args->out_hdr,dst,"AN",&an,1) < 0 ) error("Could not update INFO/AN\n");
+    }
+    if ( update_ac && bcf_update_info_int32(args->out_hdr,dst,"AC",ac+1,dst->n_allele-1) < 0 ) error("Could not update INFO/AC\n");
+}
+
 char **merge_alleles(char **a, int na, int *map, char **b, int *nb, int *mb);   // see vcfmerge.c
 static void merge_biallelics_to_multiallelic(args_t *args, bcf1_t *dst, bcf1_t **lines, int nlines)
 {
@@ -1917,6 +2170,12 @@ static void merge_biallelics_to_multiallelic(args_t *args, bcf1_t *dst, bcf1_t *
         else if ( type==BCF_HT_INT || type==BCF_HT_REAL ) merge_format_numeric(args, lines, nlines, fmt, dst);
         else merge_format_string(args, lines, nlines, fmt, dst);
     }
+
+    // update AN,AC if needed, INFO counts can be inconsistent
+    // NB: this changes the original behavior, counts intentionally describing different
+    // cohort will be recalculated
+    update_an_ac(args, dst);
+
     args->njoined++;
 }
 
@@ -2014,7 +2273,39 @@ static bcf1_t *mrows_flush(args_t *args)
     args->mrows_first++;
     return args->mrows[ibeg];
 }
-static void cmpals_add(cmpals_t *ca, bcf1_t *rec)
+static char *strdup_allele_key(const char *allele)
+{
+    char *key = strdup(allele);
+    if ( !key ) error("Could not allocate memory\n");
+    set_sequence_case(key,0);
+    return key;
+}
+static char *strdup_alt_svlen(args_t *args, bcf1_t *rec, int ial)
+{
+    if ( rec->d.allele[ial][0]!='<' ) return strdup_allele_key(rec->d.allele[ial]);
+
+    int ntmp = args->ntmp_arr1 / sizeof(int32_t);
+    int n = bcf_get_info_int32(args->hdr, rec, "SVLEN", &args->tmp_arr1, &ntmp);
+    args->ntmp_arr1 = ntmp * sizeof(int32_t);
+    int32_t *svlen = (int32_t *) args->tmp_arr1;
+    if ( n<=0 ) return strdup(rec->d.allele[ial]);
+
+    if ( n+1 != rec->n_allele )
+    {
+        // there should be as many SVLEN numbers as there are ALT alleles
+        static int warned = 0;
+        if ( !warned )
+        {
+            fprintf(stderr,"TODO: different number of ALT alleles and SVLEN fields %s:%"PRIhts_pos"\n",bcf_seqname(args->hdr,rec),rec->pos+1);
+            warned = 1;
+        }
+    }
+
+    kstring_t str = {0,0,0};
+    ksprintf(&str,"%s.%d",rec->d.allele[ial],svlen[ial-1]);
+    return str.s;
+}
+static void cmpals_add(args_t *args, cmpals_t *ca, bcf1_t *rec)
 {
     ca->ncmpals++;
     hts_expand0(cmpals1_t, ca->ncmpals, ca->mcmpals, ca->cmpals);
@@ -2022,10 +2313,11 @@ static void cmpals_add(cmpals_t *ca, bcf1_t *rec)
     free(cmpals->ref);
     cmpals->ref = strdup(rec->d.allele[0]);
     cmpals->n   = rec->n_allele;
+
     if ( rec->n_allele==2 )
     {
         free(cmpals->alt);
-        cmpals->alt = strdup(rec->d.allele[1]);
+        cmpals->alt = strdup_alt_svlen(args,rec,1);
     }
     else
     {
@@ -2033,12 +2325,13 @@ static void cmpals_add(cmpals_t *ca, bcf1_t *rec)
         cmpals->hash = khash_str2int_init();
         int i;
         for (i=1; i<rec->n_allele; i++)
-            khash_str2int_inc(cmpals->hash, strdup(rec->d.allele[i]));
+            khash_str2int_inc(cmpals->hash, strdup_allele_key(rec->d.allele[i]));
     }
 }
-static int cmpals_match(cmpals_t *ca, bcf1_t *rec)
+static int cmpals_match(args_t *args, cmpals_t *ca, bcf1_t *rec)
 {
     int i, j;
+    char *alt_svlen = rec->n_allele==2 ? strdup_alt_svlen(args,rec,1) : NULL;
     for (i=0; i<ca->ncmpals; i++)
     {
         cmpals1_t *cmpals = ca->cmpals + i;
@@ -2050,16 +2343,23 @@ static int cmpals_match(cmpals_t *ca, bcf1_t *rec)
         // the most frequent case
         if ( rec->n_allele==2 )
         {
-            if ( strcasecmp(rec->d.allele[1], cmpals->alt) ) continue;
+            if ( strcmp(alt_svlen, cmpals->alt) ) continue;
+            free(alt_svlen);
             return 1;
         }
 
         khash_t(str2int) *hash = (khash_t(str2int)*) cmpals->hash;
         for (j=1; j<rec->n_allele; j++)
-            if ( !khash_str2int_has_key(hash, rec->d.allele[j]) ) break;
+        {
+            char *key = strdup_allele_key(rec->d.allele[j]);
+            int found = khash_str2int_has_key(hash,key);
+            free(key);
+            if ( !found ) break;
+        }
         if ( j<rec->n_allele ) continue;
         return 1;
     }
+    free(alt_svlen);
     return 0;
 }
 static void cmpals_reset(cmpals_t *ca) { ca->ncmpals = 0; }
@@ -2076,6 +2376,29 @@ static void cmpals_destroy(cmpals_t *ca)
     free(ca->cmpals);
 }
 
+static void write_norm_record(args_t *args, htsFile *file, bcf1_t *line, int pass)
+{
+    int changed = pass ? set_allele_case(args,line) : 0;
+    if ( bcf_write1(file,args->out_hdr,line)!=0 )
+        error("[%s] Error: cannot write to %s\n", __func__,args->output_fname);
+    args->ncase_changed += changed;
+}
+
+static void join_or_write(args_t *args, htsFile *file, bcf1_t *line, int pass)
+{
+    if ( args->abuf_mode!=JOIN )
+    {
+        write_norm_record(args,file,line,pass);
+        return;
+    }
+    // JOIN receives records sorted by their normalized positions.
+    // An excluded record closes the block before passing through unchanged.
+    bcf1_t *out;
+    if ( pass ) abuf_push(args->abuf,line);
+    while ( (out=abuf_flush(args->abuf,!pass)) ) write_norm_record(args,file,out,1);
+    if ( !pass ) write_norm_record(args,file,line,0);
+}
+
 static void flush_buffer(args_t *args, htsFile *file, int n)
 {
     bcf1_t *line;
@@ -2084,42 +2407,47 @@ static void flush_buffer(args_t *args, htsFile *file, int n)
     for (i=0; i<n; i++)
     {
         k = rbuf_shift(&args->rbuf);
+        if ( !args->lines[k].pass )
+        {
+            join_or_write(args,file,args->lines[k].rec,0);
+            continue;
+        }
         if ( args->mrows_op==MROWS_MERGE )
         {
-            if ( mrows_can_flush(args, args->lines[k]) )
+            if ( mrows_can_flush(args, args->lines[k].rec) )
             {
                 while ( (line=mrows_flush(args)) )
-                    if ( bcf_write1(file, args->out_hdr, line)!=0 ) error("[%s] Error: cannot write to %s\n", __func__,args->output_fname);
+                    write_norm_record(args,file,line,1);
             }
-            mrows_push(args, &args->lines[k]);
+            mrows_push(args, &args->lines[k].rec);
             continue;
         }
         else if ( args->rmdup )
         {
-            int line_type = bcf_get_variant_types(args->lines[k]);
-            if ( prev_rid>=0 && prev_rid==args->lines[k]->rid && prev_pos==args->lines[k]->pos )
+            int line_type = bcf_get_variant_types(args->lines[k].rec);
+            if ( prev_rid>=0 && prev_rid==args->lines[k].rec->rid && prev_pos==args->lines[k].rec->pos )
             {
-                if ( args->rmdup & BCF_SR_PAIR_ANY ) continue;    // rmdup by position only
-                if ( args->rmdup & BCF_SR_PAIR_SNPS && line_type&(VCF_SNP|VCF_MNP) && prev_type&(VCF_SNP|VCF_MNP) ) continue;
-                if ( args->rmdup & BCF_SR_PAIR_INDELS && line_type&(VCF_INDEL) && prev_type&(VCF_INDEL) ) continue;
-                if ( args->rmdup & BCF_SR_PAIR_EXACT && cmpals_match(&args->cmpals_out, args->lines[k]) ) continue;
+                if ( args->rmdup & BCF_SR_PAIR_ANY ) { args->nrmdup++; continue; }   // rmdup by position only
+                if ( args->rmdup & BCF_SR_PAIR_SNPS && line_type&(VCF_SNP|VCF_MNP) && prev_type&(VCF_SNP|VCF_MNP) ) { args->nrmdup++; continue; }
+                if ( args->rmdup & BCF_SR_PAIR_INDELS && line_type&(VCF_INDEL) && prev_type&(VCF_INDEL) ) { args->nrmdup++; continue; }
+                if ( args->rmdup & BCF_SR_PAIR_EXACT && cmpals_match(args, &args->cmpals_out, args->lines[k].rec) ) { args->nrmdup++; continue; }
             }
             else
             {
-                prev_rid  = args->lines[k]->rid;
-                prev_pos  = args->lines[k]->pos;
+                prev_rid  = args->lines[k].rec->rid;
+                prev_pos  = args->lines[k].rec->pos;
                 prev_type = 0;
                 if ( args->rmdup & BCF_SR_PAIR_EXACT ) cmpals_reset(&args->cmpals_out);
             }
             prev_type |= line_type;
-            if ( args->rmdup & BCF_SR_PAIR_EXACT ) cmpals_add(&args->cmpals_out, args->lines[k]);
+            if ( args->rmdup & BCF_SR_PAIR_EXACT ) cmpals_add(args,&args->cmpals_out, args->lines[k].rec);
         }
-        if ( bcf_write1(file, args->out_hdr, args->lines[k])!=0 ) error("[%s] Error: cannot write to %s\n", __func__,args->output_fname);
+        join_or_write(args,file,args->lines[k].rec,1);
     }
     if ( args->mrows_op==MROWS_MERGE && !args->rbuf.n )
     {
         while ( (line=mrows_flush(args)) )
-            if ( bcf_write1(file, args->out_hdr, line)!=0 ) error("[%s] Error: cannot write to %s\n", __func__,args->output_fname);
+            write_norm_record(args,file,line,1);
     }
 }
 
@@ -2136,10 +2464,16 @@ static void init_data(args_t *args)
 
     args->out_hdr = args->hdr;
     if ( args->old_rec_tag )
-        bcf_hdr_printf(args->out_hdr,"##INFO=<ID=%s,Number=1,Type=String,Description=\"Original variant. Format: CHR|POS|REF|ALT|USED_ALT_IDX\">",args->old_rec_tag);
+    {
+        if ( bcf_hdr_printf(args->out_hdr,"##INFO=<ID=%s,Number=1,Type=String,Description=\"Original variant. Format: CHR|POS|REF|ALT|USED_ALT_IDX\">",args->old_rec_tag) < 0 )
+            error("Failed to add the INFO/%s header line\n", args->old_rec_tag);
+
+        // Adding a line can rehash the header dictionaries, leaving the pointers used by bcf_hdr_id2*() stale until bcf_hdr_sync() (htslib PR #2146).
+        if ( bcf_hdr_sync(args->out_hdr) < 0 ) error("bcf_hdr_sync failed\n");
+    }
 
     rbuf_init(&args->rbuf, 100);
-    args->lines = (bcf1_t**) calloc(args->rbuf.m, sizeof(bcf1_t*));
+    args->lines = (line_t*) calloc(args->rbuf.m, sizeof(*args->lines));
     if ( args->ref_fname )
     {
         args->fai = fai_load(args->ref_fname);
@@ -2151,31 +2485,67 @@ static void init_data(args_t *args)
         args->tmp_str = (kstring_t*) calloc(bcf_hdr_nsamples(args->hdr),sizeof(kstring_t));
         args->diploid = (uint8_t*) malloc(bcf_hdr_nsamples(args->hdr));
     }
-    if ( args->atomize==SPLIT )
+    if ( args->mrows_op==MROWS_SPLIT )
     {
-        args->abuf = abuf_init(args->hdr, SPLIT);
+        // check the sanity of splitted fields, specifically of SVLEN (#2371)
+        int id = bcf_hdr_id2int(args->hdr,BCF_DT_ID,"SVLEN");
+        if ( id>=0 && bcf_hdr_id2length(args->hdr,BCF_HL_INFO,id)!=BCF_VL_A )
+            fprintf(stderr,
+                "Warning: the tag INFO/SVLEN must be defined as Number=A in order for the field to be split\n"
+                "         (the command `bcftools reheader` can be used to fix the header)\n");
+    }
+    if ( args->abuf_mode!=NONE )
+    {
+        args->abuf = abuf_init(args->hdr, args->abuf_mode);
         abuf_set_opt(args->abuf, bcf_hdr_t*, BCF_HDR, args->out_hdr);
-        if ( args->old_rec_tag )
+        if ( args->abuf_mode==JOIN )
         {
-            abuf_set_opt(args->abuf, const char*, INFO_TAG, args->old_rec_tag);
-            if ( bcf_hdr_sync(args->out_hdr)!=0 ) error("bcf_hdr_sync failed\n");
+            abuf_set_opt(args->abuf, int, SNVS_ONLY, args->snvs_only);
         }
-        abuf_set_opt(args->abuf, int, STAR_ALLELE, args->use_star_allele);
+        if ( args->abuf_mode==SPLIT )
+        {
+            if ( args->old_rec_tag )
+            {
+                abuf_set_opt(args->abuf, const char*, INFO_TAG, args->old_rec_tag);
+                if ( bcf_hdr_sync(args->out_hdr)!=0 ) error("bcf_hdr_sync failed\n");
+            }
+            abuf_set_opt(args->abuf, int, STAR_ALLELE, args->use_star_allele);
+        }
     }
     if ( args->gff_fname )
     {
         args->gff = gff_init(args->gff_fname);
-        gff_set(args->gff,verbosity,args->gff_verbosity);
-        gff_set(args->gff,strip_chr_names,1);
+        gff_set(args->gff,verbosity,args->verbose);
         gff_parse(args->gff);
         args->idx_tscript = gff_get(args->gff,idx_tscript);
         args->itr_tscript = regitr_init(NULL);
     }
+    if ( args->filter_str )
+        args->filter = filter_init(args->hdr, args->filter_str);
+    args->filter_pass = 1;
+
     args->out_hdr = bcf_hdr_dup(args->out_hdr);
+
+    if ( args->no_update_str )
+    {
+        const char *str = args->no_update_str;
+        while (1)
+        {
+            size_t n = strcspn(str,",");
+            if ( n==2 && !strncmp(str,"AC",2) ) args->update_tags &= ~UPDATE_AC;
+            else if ( n==2 && !strncmp(str,"AN",2) ) args->update_tags &= ~UPDATE_AN;
+            else
+                error("Unsupported tag in --no-update: \"%s\". Expected AC or AN.\n",args->no_update_str);
+            str += n;
+            if ( !*str ) break;
+            str++;
+        }
+    }
 }
 
 static void destroy_data(args_t *args)
 {
+    if ( args->filter ) filter_destroy(args->filter);
     if ( args->gff )
     {
         gff_destroy(args->gff);
@@ -2185,7 +2555,7 @@ static void destroy_data(args_t *args)
     cmpals_destroy(&args->cmpals_out);
     int i;
     for (i=0; i<args->rbuf.m; i++)
-        if ( args->lines[i] ) bcf_destroy1(args->lines[i]);
+        if ( args->lines[i].rec ) bcf_destroy1(args->lines[i].rec);
     free(args->lines);
     for (i=0; i<args->mtmp_lines; i++)
         if ( args->tmp_lines[i] ) bcf_destroy1(args->tmp_lines[i]);
@@ -2202,6 +2572,7 @@ static void destroy_data(args_t *args)
     free(args->tmp_als);
     free(args->tmp_sym);
     free(args->tmp_kstr.s);
+    free(args->old_rec_tag_kstr.s);
     if ( args->tmp_str )
     {
         for (i=0; i<bcf_hdr_nsamples(args->hdr); i++) free(args->tmp_str[i].s);
@@ -2218,23 +2589,28 @@ static void destroy_data(args_t *args)
     if ( args->mrow_out ) bcf_destroy1(args->mrow_out);
     if ( args->fai ) fai_destroy(args->fai);
     if ( args->mseq ) free(args->seq);
+    free(args->progress);
 }
 
-
-static void normalize_line(args_t *args, bcf1_t *line)
+// return 0 on success, -1 if line was skipped (due to ref mismatch)
+static int normalize_line(args_t *args, bcf1_t *line)
 {
     if ( args->fai )
     {
-        if ( args->check_ref & CHECK_REF_FIX ) fix_ref(args, line);
-        if ( args->do_indels )
+        if ( args->filter_pass && (args->check_ref & CHECK_REF_FIX) )
         {
-            int ret = realign(args, line);
+            old_rec_tag_init(args,line);
+            if ( fix_ref(args,line) ) old_rec_tag_set(args,line,0);
+        }
+        if ( line->rlen < args->do_realign )
+        {
+            int ret = args->filter_pass ? realign(args, line) : ERR_OK;
 
             // exclude broken VCF lines
             if ( ret==ERR_REF_MISMATCH && args->check_ref & CHECK_REF_SKIP )
             {
                 args->nskipped++;
-                return;
+                return -1;
             }
             if ( ret==ERR_DUP_ALLELE )
             {
@@ -2248,43 +2624,57 @@ static void normalize_line(args_t *args, bcf1_t *line)
         }
     }
 
-    if ( args->atomize==SPLIT ) abuf_push(args->abuf,line);
+    if ( args->filter_pass && args->abuf_mode==SPLIT ) abuf_push(args->abuf,line);
     while (1)
     {
-        if ( args->atomize==SPLIT )
+        if ( args->filter_pass && args->abuf_mode==SPLIT )
         {
             line = abuf_flush(args->abuf, 0);
             if ( !line ) break;
         }
 
-        // insert into sorted buffer
-        rbuf_expand0(&args->rbuf,bcf1_t*,args->rbuf.n+1,args->lines);
+        // insert line into sorted buffer
+        rbuf_expand0(&args->rbuf,line_t,args->rbuf.n+1,args->lines);
         int i,j;
         i = j = rbuf_append(&args->rbuf);
-        if ( args->lines[i] ) bcf_destroy(args->lines[i]);
-        args->lines[i] = bcf_dup(line);
+        if ( args->lines[i].rec ) bcf_destroy(args->lines[i].rec);
+        args->lines[i].rec  = bcf_dup(line);
+        args->lines[i].pass = args->filter_pass;
         while ( rbuf_prev(&args->rbuf,&i) )
         {
-            if ( args->lines[i]->rid==args->lines[j]->rid && args->lines[i]->pos > args->lines[j]->pos ) SWAP(bcf1_t*, args->lines[i], args->lines[j]);
+            if ( args->lines[i].rec->rid==args->lines[j].rec->rid )
+            {
+                bcf_unpack(args->lines[i].rec, BCF_UN_STR);
+                bcf_unpack(args->lines[j].rec, BCF_UN_STR);
+                if ( args->cmp_func(&args->lines[i].rec, &args->lines[j].rec) > 0) SWAP(line_t, args->lines[i], args->lines[j]);
+            }
             j = i;
         }
-        if ( args->atomize!=SPLIT ) break;
+        if ( !args->filter_pass || args->abuf_mode!=SPLIT ) break;
     }
+    return 0;
 }
 
-// return 0 on success, 1 when done
+// return 0 on success, 1 when done, -1 if line skipped
 static int split_and_normalize(args_t *args)
 {
     if ( !bcf_sr_next_line(args->files) ) return 1;
 
     bcf1_t *line = bcf_sr_get_line(args->files,0);
     args->ntotal++;
+    if ( args->progress ) progress_update(args->progress, bcf_seqname(args->hdr,line), line->pos+1);
 
-    if ( args->mrows_op!=MROWS_SPLIT || line->n_allele<=2 )
+    if ( args->filter )
+    {
+        args->filter_pass = filter_test(args->filter,line,NULL);
+        if ( args->filter_logic==FLT_EXCLUDE ) args->filter_pass = args->filter_pass ? 0 : 1;
+        if ( !args->filter_pass ) args->nfilter++;
+    }
+
+    if ( args->mrows_op!=MROWS_SPLIT || line->n_allele<=2 || !args->filter_pass )
     {
         // normal operation, no splitting
-        normalize_line(args, line);
-        return 0;
+        return normalize_line(args, line);
     }
 
     // any restrictions on variant types to split?
@@ -2293,8 +2683,7 @@ static int split_and_normalize(args_t *args)
         int type = args->mrows_collapse==COLLAPSE_SNPS ? VCF_SNP : VCF_INDEL;
         if ( !(bcf_get_variant_types(line) & type) )
         {
-            normalize_line(args, line);
-            return 0;
+            return normalize_line(args, line);
         }
     }
 
@@ -2303,7 +2692,11 @@ static int split_and_normalize(args_t *args)
 
     int j;
     for (j=0; j<args->ntmp_lines; j++)
-        normalize_line(args, args->tmp_lines[j]);
+    {
+        int ret = normalize_line(args, args->tmp_lines[j]);
+        if (ret)
+            return ret;
+    }
 
     return 0;
 }
@@ -2328,12 +2721,15 @@ static void normalize_vcf(args_t *args)
         int done = 0;
         while (1)
         {
-            done = split_and_normalize(args);
+            do
+            {
+                done = split_and_normalize(args);
+            } while (done < 0); // Skipped line
             if ( done ) break;      // no more lines available
             int i = args->rbuf.f;
             int j = rbuf_last(&args->rbuf);
-            if ( args->lines[i]->rid != args->lines[j]->rid ) break;
-            if ( args->lines[i]->pos != args->lines[j]->pos ) break;
+            if ( args->lines[i].rec->rid != args->lines[j].rec->rid ) break;
+            if ( args->lines[i].rec->pos != args->lines[j].rec->pos ) break;
         }
         if ( done ) break;
 
@@ -2343,21 +2739,28 @@ static void normalize_vcf(args_t *args)
         int i, j = 0;
         for (i=-1; rbuf_next(&args->rbuf,&i); )
         {
-            if ( args->lines[ifst]->rid != args->lines[ilast]->rid )
+            if ( args->lines[ifst].rec->rid != args->lines[ilast].rec->rid )
             {
                 // there are two chromosomes in the buffer, count how many are on the first chromosome
-                if ( args->lines[ifst]->rid != args->lines[i]->rid ) break;
+                if ( args->lines[ifst].rec->rid != args->lines[i].rec->rid ) break;
                 j++;
                 continue;
             }
             // there is just one chromosome, flush only lines that are unlikely to change order on
             // realigning (the buf_win constant)
-            if ( args->lines[ilast]->pos - args->lines[i]->pos < args->buf_win ) break;
+            if ( args->lines[ilast].rec->pos - args->lines[i].rec->pos < args->buf_win ) break;
             j++;
         }
         if ( j>0 ) flush_buffer(args, args->out, j);
     }
     flush_buffer(args, args->out, args->rbuf.n);
+    if ( args->abuf_mode==JOIN )
+    {
+        bcf1_t *line;
+        while ( (line=abuf_flush(args->abuf,1)) ) write_norm_record(args,args->out,line,1);
+        args->njoined += abuf_get_val(args->abuf,uint64_t,N_JOINED);
+    }
+    if ( args->files->errnum ) error("Error: %s\n", bcf_sr_strerror(args->files->errnum));
     if ( args->write_index )
     {
         if ( bcf_idx_save(args->out)<0 )
@@ -2369,9 +2772,11 @@ static void normalize_vcf(args_t *args)
     }
     if ( hts_close(args->out)!=0 ) error("[%s] Error: close failed .. %s\n", __func__,args->output_fname);
 
-    fprintf(stderr,"Lines   total/split/joined/realigned/skipped:\t%d/%d/%d/%d/%d\n", args->ntotal,args->nsplit,args->njoined,args->nchanged,args->nskipped);
+    fprintf(stderr,"Lines   total/split/joined/realigned/mismatch_removed/dup_removed/skipped:\t%"PRIu64"/%"PRIu64"/%"PRIu64"/%"PRIu64"/%"PRIu64"/%"PRIu64"/%"PRIu64"\n",
+        args->ntotal,args->nsplit,args->njoined,args->nchanged,args->nskipped,args->nrmdup,args->nfilter);
+    fprintf(stderr,"Records with case changed:\t%"PRIu64"\n",args->ncase_changed);
     if ( args->check_ref & CHECK_REF_FIX )
-        fprintf(stderr,"REF/ALT total/modified/added:  \t%d/%d/%d\n", args->nref.tot,args->nref.swap,args->nref.set);
+        fprintf(stderr,"REF/ALT total/modified/added:  \t%"PRIu64"/%"PRIu64"/%"PRIu64"\n", args->nref.tot,args->nref.swap,args->nref.set);
 }
 
 static void usage(void)
@@ -2383,31 +2788,46 @@ static void usage(void)
     fprintf(stderr, "Usage:   bcftools norm [options] <in.vcf.gz>\n");
     fprintf(stderr, "\n");
     fprintf(stderr, "Options:\n");
+    fprintf(stderr, "    -A, --deatomize EXPR            Join atomic variants using the specified strategy (EXPERIMENTAL)\n");
+    fprintf(stderr, "                                       all  .. adjacent or overlapping records (only FORMAT/GT for now)\n");
+    fprintf(stderr, "                                       snvs .. join adjacent or overlapping SNVs and MNVs\n");
     fprintf(stderr, "    -a, --atomize                   Decompose complex variants (e.g. MNVs become consecutive SNVs)\n");
     fprintf(stderr, "        --atom-overlaps '*'|.       Use the star allele (*) for overlapping alleles or set to missing (.) [*]\n");
-    fprintf(stderr, "    -c, --check-ref e|w|x|s         Check REF alleles and exit (e), warn (w), exclude (x), or set (s) bad sites [e]\n");
+    fprintf(stderr, "    -c, --check-ref ACTION          Check REF and control allele case [e]\n");
+    fprintf(stderr, "                                       e .. exit on bad sites\n");
+    fprintf(stderr, "                                       s .. set to match the reference\n");
+    fprintf(stderr, "                                       w .. warn on bad sites\n");
+    fprintf(stderr, "                                       x .. exclude\n");
+    fprintf(stderr, "                                     Letter-case handling; if unspecified, retain existing case\n");
+    fprintf(stderr, "                                       c .. match REF case to FASTA; ALT follows anchor case\n");
+    fprintf(stderr, "                                       C .. uppercase REF and ALT sequence\n");
     fprintf(stderr, "    -D, --remove-duplicates         Remove duplicate lines of the same type.\n");
     fprintf(stderr, "    -d, --rm-dup TYPE               Remove duplicate snps|indels|both|all|exact\n");
+    fprintf(stderr, "    -e, --exclude EXPR              Do not normalize records for which the expression is true (see man page for details)\n");
     fprintf(stderr, "    -f, --fasta-ref FILE            Reference sequence\n");
     fprintf(stderr, "        --force                     Try to proceed even if malformed tags are encountered. Experimental, use at your own risk\n");
     fprintf(stderr, "    -g, --gff-annot FILE            Follow HGVS 3'rule and right-align variants in transcripts on the forward strand\n");
+    fprintf(stderr, "    -i, --include EXPR              Normalize only records for which the expression is true (see man page for details)\n");
     fprintf(stderr, "        --keep-sum TAG,..           Keep vector sum constant when splitting multiallelics (see github issue #360)\n");
     fprintf(stderr, "    -m, --multiallelics -|+TYPE     Split multiallelics (-) or join biallelics (+), type: snps|indels|both|any [both]\n");
     fprintf(stderr, "        --multi-overlaps 0|.        Fill in the reference (0) or missing (.) allele when splitting multiallelics [0]\n");
     fprintf(stderr, "        --no-version                Do not append version and command line to the header\n");
-    fprintf(stderr, "    -N, --do-not-normalize          Do not normalize indels (with -m or -c s)\n");
+    fprintf(stderr, "    -N, --no-realign [NUM]          Skip realignment; optionally only for events longer than NUM bp (e.g. -N1000, no space)\n");
+    fprintf(stderr, "        --no-update LIST            Do not recalculate INFO tags from GT; supported tags: AC,AN\n");
     fprintf(stderr, "        --old-rec-tag STR           Annotate modified records with INFO/STR indicating the original variant\n");
     fprintf(stderr, "    -o, --output FILE               Write output to a file [standard output]\n");
     fprintf(stderr, "    -O, --output-type u|b|v|z[0-9]  u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v]\n");
+    fprintf(stderr, "        --progress[=INT]            Print the current position (CHR:POS) to stderr every INT seconds [60]\n");
     fprintf(stderr, "    -r, --regions REGION            Restrict to comma-separated list of regions\n");
     fprintf(stderr, "    -R, --regions-file FILE         Restrict to regions listed in a file\n");
     fprintf(stderr, "        --regions-overlap 0|1|2     Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1]\n");
     fprintf(stderr, "    -s, --strict-filter             When merging (-m+), merged site is PASS only if all sites being merged PASS\n");
+    fprintf(stderr, "    -S, --sort METHOD               Sort order: chr_pos,lex [chr_pos]\n");
     fprintf(stderr, "    -t, --targets REGION            Similar to -r but streams rather than index-jumps\n");
     fprintf(stderr, "    -T, --targets-file FILE         Similar to -R but streams rather than index-jumps\n");
     fprintf(stderr, "        --targets-overlap 0|1|2     Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0]\n");
     fprintf(stderr, "        --threads INT               Use multithreading with INT worker threads [0]\n");
-    fprintf(stderr, "    -v, --verbose INT               Verbosity level (0-2) of GFF parsing [1]\n");
+    fprintf(stderr, "    -v, --verbosity INT             Verbosity level\n");
     fprintf(stderr, "    -w, --site-win INT              Buffer for sorting lines which changed position during realignment [1000]\n");
     fprintf(stderr, "    -W, --write-index[=FMT]         Automatically index the output files [off]\n");
     fprintf(stderr, "\n");
@@ -2421,6 +2841,30 @@ static void usage(void)
     exit(1);
 }
 
+static void parse_check_ref(args_t *args, const char *str)
+{
+    if ( !*str ) error("Empty --check-ref argument\n");
+    const char *p;
+    for (p=str; *p; p++)
+    {
+        switch (*p)
+        {
+            case 'e': args->check_ref |= CHECK_REF_EXIT; break;
+            case 'w': args->check_ref |= CHECK_REF_WARN; break;
+            case 'x': args->check_ref |= CHECK_REF_SKIP; break;
+            case 's': args->check_ref |= CHECK_REF_FIX; break;
+            case 'c':
+            case 'C':
+            {
+                int mode = *p=='c' ? ALLELE_CASE_FASTA : ALLELE_CASE_UPPER;
+                if ( args->allele_case!=ALLELE_CASE_KEEP && args->allele_case!=mode ) error("Cannot combine --check-ref c and C\n");
+                args->allele_case = mode;
+                break;
+            }
+            default: error("Unknown --check-ref action: %c\n",*p);
+        }
+    }
+}
 int main_vcfnorm(int argc, char *argv[])
 {
     int c;
@@ -2434,28 +2878,36 @@ int main_vcfnorm(int argc, char *argv[])
     args->aln_win = 100;
     args->buf_win = 1000;
     args->mrows_collapse = COLLAPSE_BOTH;
-    args->do_indels = 1;
     args->ma_use_ref_allele = 1;
     args->clevel = -1;
     int region_is_file  = 0;
     int targets_is_file = 0;
     args->use_star_allele = 1;
-    args->gff_verbosity = 1;
+    args->verbose = 1;
     int regions_overlap = 1;
     int targets_overlap = 0;
+    args->cmp_func = cmp_bcf_pos;
+    args->do_realign = UINT32_MAX;
+    args->update_tags = UPDATE_ALL;
 
     static struct option loptions[] =
     {
         {"help",no_argument,NULL,'h'},
         {"force",no_argument,NULL,7},
         {"atomize",no_argument,NULL,'a'},
+        {"deatomize",required_argument,NULL,'A'},
         {"atom-overlaps",required_argument,NULL,11},
+        {"include",required_argument,NULL,'i'},
+        {"exclude",required_argument,NULL,'e'},
         {"old-rec-tag",required_argument,NULL,12},
         {"keep-sum",required_argument,NULL,10},
         {"fasta-ref",required_argument,NULL,'f'},
+        {"sort",required_argument,NULL,'S'},
         {"gff-annot",required_argument,NULL,'g'},
         {"right-align",no_argument,NULL,15},            // undocumented, only for debugging
-        {"do-not-normalize",no_argument,NULL,'N'},
+        {"do-not-normalize",no_argument,NULL,16},
+        {"no-realign",optional_argument,NULL,'N'},
+        {"no-update",required_argument,NULL,17},
         {"multiallelics",required_argument,NULL,'m'},
         {"multi-overlaps",required_argument,NULL,13},
         {"regions",required_argument,NULL,'r'},
@@ -2469,16 +2921,18 @@ int main_vcfnorm(int argc, char *argv[])
         {"rm-dup",required_argument,NULL,'d'},
         {"output",required_argument,NULL,'o'},
         {"output-type",required_argument,NULL,'O'},
+        {"progress",optional_argument,NULL,14},
         {"threads",required_argument,NULL,9},
         {"check-ref",required_argument,NULL,'c'},
         {"strict-filter",no_argument,NULL,'s'},
         {"no-version",no_argument,NULL,8},
         {"write-index",optional_argument,NULL,'W'},
         {"verbose",required_argument,NULL,'v'},
+        {"verbosity",required_argument,NULL,'v'},
         {NULL,0,NULL,0}
     };
     char *tmp;
-    while ((c = getopt_long(argc, argv, "hr:R:f:w:Dd:o:O:c:m:t:T:sNag:W::v:",loptions,NULL)) >= 0) {
+    while ((c = getopt_long(argc, argv, "hr:R:f:w:Dd:o:O:c:m:t:T:sN::aA:g:W::v:S:i:e:",loptions,NULL)) >= 0) {
         switch (c) {
             case  10:
                 // possibly generalize this also to INFO/AD and other tags
@@ -2488,10 +2942,32 @@ int main_vcfnorm(int argc, char *argv[])
                 break;
             case 'g': args->gff_fname = optarg; break;
             case 'v':
-                args->gff_verbosity = atoi(optarg);
-                if ( args->gff_verbosity<0 || args->gff_verbosity>2 ) error("Error: expected integer 0-2 with -v, --verbose\n");
+                args->verbose = strtol(optarg,&tmp,10);
+                if ( *tmp || args->verbose<0 ) error("Could not parse argument: --verbosity %s\n", optarg);
+                if ( args->verbose > 3 ) hts_verbose = args->verbose;
                 break;
-            case 'a': args->atomize = SPLIT; break;
+            case 'a':
+                if ( args->abuf_mode==JOIN ) error("Cannot combine --atomize with --deatomize\n");
+                args->abuf_mode = SPLIT;
+                break;
+            case 'A':
+                if ( args->abuf_mode==SPLIT ) error("Cannot combine --atomize with --deatomize\n");
+                if ( strcasecmp(optarg,"all") && strcasecmp(optarg,"snvs") )
+                    error("Error: the --deatomize expression \"%s\" is not recognised, expected all or snvs\n",optarg);
+                args->abuf_mode = JOIN;
+                args->snvs_only = !strcasecmp(optarg,"snvs");
+                break;
+            case 'e':
+                if ( args->filter_str ) error("Error: only one -i or -e expression can be given, and they cannot be combined\n");
+                args->filter_str = optarg; args->filter_logic |= FLT_EXCLUDE; break;
+            case 'i':
+                if ( args->filter_str ) error("Error: only one -i or -e expression can be given, and they cannot be combined\n");
+                args->filter_str = optarg; args->filter_logic |= FLT_INCLUDE; break;
+            case 'S':
+                if ( !strcasecmp(optarg,"pos") ) args->cmp_func = cmp_bcf_pos;
+                else if ( !strcasecmp(optarg,"lex") ) args->cmp_func = cmp_bcf_pos_ref_alt;
+                else error("Error: the sort order --sort %s is not recognised\n",optarg);
+                break;
             case 11 :
                 if ( optarg[0]=='*' ) args->use_star_allele = 1;
                 else if ( optarg[0]=='.' ) args->use_star_allele = 0;
@@ -2508,7 +2984,18 @@ int main_vcfnorm(int argc, char *argv[])
                     error("Unsupported index format '%s'\n", optarg);
                 break;
             case 15 : args->right_align = 1; break;
-            case 'N': args->do_indels = 0; break;
+            case 16 : args->do_realign = 0; break;
+            case 17 : args->no_update_str = optarg; break;
+            case 'N':
+                if ( !optarg ) args->do_realign = 0;
+                else
+                {
+                    errno = 0;
+                    double val = strtod(optarg,&tmp);
+                    if ( errno || tmp == optarg || *tmp || val < 0 || val > UINT32_MAX ) error("Could not parse argument: -N, --no-realign %s\n", optarg);
+                    args->do_realign = (uint32_t)val;
+                }
+                break;
             case 'd':
                 if ( !strcmp("snps",optarg) ) args->rmdup = BCF_SR_PAIR_SNPS;
                 else if ( !strcmp("indels",optarg) ) args->rmdup = BCF_SR_PAIR_INDELS;
@@ -2532,12 +3019,7 @@ int main_vcfnorm(int argc, char *argv[])
                     else error("The argument to -m not recognised: %s\n", optarg);
                 }
                 break;
-            case 'c':
-                if ( strchr(optarg,'w') ) args->check_ref |= CHECK_REF_WARN;
-                if ( strchr(optarg,'x') ) args->check_ref |= CHECK_REF_SKIP;
-                if ( strchr(optarg,'s') ) args->check_ref |= CHECK_REF_FIX;
-                if ( strchr(optarg,'e') ) args->check_ref = CHECK_REF_EXIT; // overrides the above
-                break;
+            case 'c': parse_check_ref(args,optarg); break;
             case 'O':
                 switch (optarg[0]) {
                     case 'b': args->output_type = FT_BCF_GZ; break;
@@ -2558,7 +3040,7 @@ int main_vcfnorm(int argc, char *argv[])
                 break;
             case 'o': args->output_fname = optarg; break;
             case 'D':
-                fprintf(stderr,"Warning: `-D` is functional but deprecated, replaced by and alias of `-d none`.\n");
+                fprintf(stderr,"Warning: `-D` is functional but deprecated, replaced by and alias of `-d exact`.\n");
                 args->rmdup = BCF_SR_PAIR_EXACT;
                 break;
             case 's': args->strict_filter = 1; break;
@@ -2573,6 +3055,7 @@ int main_vcfnorm(int argc, char *argv[])
                 break;
             case  9 : args->n_threads = strtol(optarg, 0, 0); break;
             case  8 : args->record_cmd_line = 0; break;
+            case 14 : args->progress = progress_init("norm", optarg); break;
             case  7 : args->force = 1; break;
             case  1 :
                 regions_overlap = parse_overlap_option(optarg);
@@ -2596,9 +3079,16 @@ int main_vcfnorm(int argc, char *argv[])
     }
     else fname = argv[optind];
 
-    if ( !args->ref_fname && !args->mrows_op && !args->rmdup && args->atomize==NONE ) error("Expected -a, -f, -m, -D or -d option\n");
+    if ( args->abuf_mode==JOIN && args->mrows_op==MROWS_MERGE )
+        error("Cannot combine --deatomize with -m+; run them separately\n");
+
+    // Keep mismatch actions separate from case handling: e overrides w/x/s.
+    if ( args->check_ref & CHECK_REF_EXIT ) args->check_ref = CHECK_REF_EXIT;
     if ( !args->check_ref && args->ref_fname ) args->check_ref = CHECK_REF_EXIT;
-    if ( args->check_ref && !args->ref_fname ) error("Expected --fasta-ref with --check-ref\n");
+    if ( !args->ref_fname && (args->check_ref || args->allele_case==ALLELE_CASE_FASTA) )
+        error("The requested --check-ref action requires --fasta-ref\n");
+    if ( !args->ref_fname && !args->mrows_op && !args->rmdup && args->abuf_mode==NONE && args->allele_case==ALLELE_CASE_KEEP )
+        error("Expected -a, -A, -f, -m, -D, -d or --check-ref C\n");
 
     if ( args->region )
     {

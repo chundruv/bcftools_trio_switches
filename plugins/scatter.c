@@ -28,6 +28,7 @@
 #include <unistd.h>
 #include <ctype.h>
 #include <htslib/synced_bcf_reader.h>
+#include <htslib/hts_defs.h>
 #include "bcftools.h"
 #include "htslib/khash_str2int.h"
 #include "regidx.h"
@@ -97,6 +98,7 @@ static const char *usage_text(void)
         "   -x, --extra STRING              Output records not overlapping listed regions in separate file\n"
         "   -p, --prefix STRING             Prepend string to output VCF names\n"
         "       --hts-opts LIST             Low-level options to pass to HTSlib, e.g. block_size=32768\n"
+        "   -v, --verbosity INT             Verbosity level\n"
         "   -W, --write-index[=FMT]         Automatically index the output files [off]\n"
         "\n"
         "Examples:\n"
@@ -108,19 +110,19 @@ static const char *usage_text(void)
         "\n";
 }
 
-void mkdir_p(const char *fmt, ...);
+void mkdir_p(const char *fmt, ...) HTS_FORMAT(HTS_PRINTF_FMT, 1, 2);
 
 // most of this code was inspired by Petr Danecek's code in regidx.c
 #define MAX_COOR_0 REGIDX_MAX   // CSI and hts_itr_query limit, 0-based
 int regidx_parse_reg_name(const char *line, char **chr_beg, char **chr_end, uint32_t *beg, uint32_t *end, void *payload, void *usr)
 {
     char *ss = (char*) line;
-    while ( *ss && isspace(*ss) ) ss++;
+    while ( *ss && isspace_c(*ss) ) ss++;
     if ( !*ss ) return -1;      // skip blank lines
     if ( *ss=='#' ) return -1;  // skip comments
 
     char *se = ss;
-    while ( *se && *se!=':' && !isspace(*se) ) se++;
+    while ( *se && *se!=':' && !isspace_c(*se) ) se++;
 
     *chr_beg = ss;
     *chr_end = se-1;
@@ -138,9 +140,9 @@ int regidx_parse_reg_name(const char *line, char **chr_beg, char **chr_end, uint
         if ( *beg==0 ) { fprintf(stderr,"Could not parse reg line, expected 1-based coordinate: %s\n", line); return -2; }
         (*beg)--;
 
-        if ( !se[0] || isspace(se[0])) {
+        if ( !se[0] || isspace_c(se[0])) {
             *end = *beg;
-        } else if ( se[0] == '-' && (!se[1] || isspace(se[1])) ) {
+        } else if ( se[0] == '-' && (!se[1] || isspace_c(se[1])) ) {
            *end = MAX_COOR_0;
            se++;
         } else {
@@ -153,7 +155,7 @@ int regidx_parse_reg_name(const char *line, char **chr_beg, char **chr_end, uint
     }
 
     ss = se;
-    while ( *ss && isspace(*ss) ) ss++;
+    while ( *ss && isspace_c(*ss) ) ss++;
     if ( !ss[0] ) ss = (char *)line;
 
     int *idx = (int *)payload;
@@ -178,7 +180,7 @@ static void open_set(subset_t *set, args_t *args)
     int k, l = args->str.l;
     if (args->prefix) kputs(args->prefix, &args->str);
     kputs(set->fname, &args->str);
-    for (k=l; k<args->str.l; k++) if ( isspace(args->str.s[k]) ) args->str.s[k] = '_';
+    for (k=l; k<args->str.l; k++) if ( isspace_c(args->str.s[k]) ) args->str.s[k] = '_';
     if ( args->output_type & FT_BCF ) kputs(".bcf", &args->str);
     else if ( args->output_type & FT_GZ ) kputs(".vcf.gz", &args->str);
     else kputs(".vcf", &args->str);
@@ -360,14 +362,18 @@ int run(int argc, char **argv)
         {"prefix",required_argument,NULL,'p'},
         {"hts-opts",required_argument,NULL,5},
         {"write-index",optional_argument,NULL,'W'},
+        {"verbosity",required_argument,NULL,'v'},
         {NULL,0,NULL,0}
     };
     int c;
     char *tmp;
-    while ((c = getopt_long(argc, argv, "e:i:o:O:r:R:t:T:n:s:S:x:p:W::h?", loptions, NULL)) >= 0)
+    while ((c = getopt_long(argc, argv, "e:i:o:O:r:R:t:T:n:s:S:x:p:W::h?v:", loptions, NULL)) >= 0)
     {
         switch (c)
         {
+            case 'v':
+                if ( apply_verbosity(optarg) < 0 ) error("Could not parse argument: --verbosity %s\n", optarg);
+                break;
             case 'e':
                 if ( args->filter_str ) error("Error: only one -i or -e expression can be given, and they cannot be combined\n");
                 args->filter_str = optarg; args->filter_logic |= FLT_EXCLUDE; break;

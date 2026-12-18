@@ -1,6 +1,6 @@
 /*  vcfroh.c -- HMM model for detecting runs of autozygosity.
 
-    Copyright (C) 2013-2022 Genome Research Ltd.
+    Copyright (C) 2013-2026 Genome Research Ltd.
 
     Author: Petr Danecek <pd3@sanger.ac.uk>
 
@@ -103,7 +103,7 @@ typedef struct _args_t
     int ntot;                   // some stats to detect if things didn't go wrong
     int nno_af;                 // number of sites rejected because AF could not be determined
     int nfiltered;              // .. because of filters
-    int nno_alt, nmultiallelic, ndup;
+    int nno_alt, nno_alt_used, nmultiallelic, ndup;
     smpl_t *smpl;               // HMM data for each sample
     smpl_ilist_t *af_smpl;      // list of samples to estimate AF from (--estimate-AF)
     smpl_ilist_t *roh_smpl;     // list of samples to analyze (--samples, --samples-file)
@@ -180,15 +180,23 @@ static void init_data(args_t *args)
                 error("Error: The FORMAT/GT tag not found in the header\n");
         }
     }
-    if ( args->fake_PLs )
+    if ( args->fake_PLs || args->include_noalt_sites )
     {
         args->gt_hdr_id = bcf_hdr_id2int(args->hdr, BCF_DT_ID, "GT");
-        if ( !bcf_hdr_idinfo_exists(args->hdr,BCF_HL_FMT,args->gt_hdr_id) )
+        if ( args->fake_PLs && !bcf_hdr_idinfo_exists(args->hdr,BCF_HL_FMT,args->gt_hdr_id) )
             error("Error: The FORMAT/GT tag not found in the header\n");
     }
 
     args->roh_smpl = smpl_ilist_init(args->hdr, args->samples, args->samples_is_file, SMPL_NONE|SMPL_VERBOSE);
-    if ( args->samples )
+    int af_needs_all_samples = args->estimate_AF && !args->af_smpl;     // AF estimation from all samples must retain them all
+    // Do not subset when the --include/--exclude expression can depend on samples, e.g. AF calculated from FORMAT/GT:
+    // the filter must see the same samples as it does with BCF input, where no subsetting is done
+    int filter_needs_all_samples = args->filter && (filter_max_unpack(args->filter) & BCF_UN_FMT);
+    if ( args->samples && !af_needs_all_samples && filter_needs_all_samples && (bcf_sr_get_reader(args->files,0))->file->format.format==vcf )
+        fprintf(stderr,"Note: The filtering expression may depend on samples not selected with -s/-S, therefore all samples will be parsed,\n"
+                       "      which can be slow for VCFs with many samples. Consider BCF input or, if appropriate, INFO tags\n"
+                       "      with the INFO/ prefix, e.g. \"INFO/AF\" instead of \"AF\", which is calculated from FORMAT/GT when INFO is absent.\n");
+    if ( args->samples && !af_needs_all_samples && !filter_needs_all_samples )
     {
         // we may be able to subset to a few samples, for a text VCF this can be a major speedup
         if ( (bcf_sr_get_reader(args->files,0))->file->format.format==vcf )
@@ -254,7 +262,7 @@ static void init_data(args_t *args)
         {
             if ( *end!=',') error("Could not parse: --buffer-size %s\n", args->buffer_size);
             args->nbuf_olap = strtol(end+1,&end,10);
-            if ( *end || args->nbuf_olap<0 ) error("Could not parse: --bufer-size %s\n", args->buffer_size);
+            if ( *end || args->nbuf_olap<0 ) error("Could not parse: --buffer-size %s\n", args->buffer_size);
         }
         if ( tmp<0 )
             args->nbuf_max = fabs(tmp)*1e6/(4+8*2)/args->roh_smpl->n;
@@ -408,7 +416,7 @@ static int load_genmap(args_t *args, const char *chr)
 
         // skip second column
         tmp++;
-        while ( *tmp && !isspace(*tmp) ) tmp++;
+        while ( *tmp && !isspace_c(*tmp) ) tmp++;
 
         // read the genetic map in cM, scale from % to likelihood
         gm->rate = strtod(tmp+1, &end);
@@ -525,7 +533,7 @@ static void flush_viterbi(args_t *args, int ismpl)
         for (i=0; i<end; i++)
         {
             int state = vpath[i*2]==STATE_AZ ? 1 : 0;
-            double qual = phred_score(1.0 - fwd[i*2 + state]);
+            double qual = phred_score(1.0 - HMM_PPROB(fwd,2,i,state));
             if ( args->output_type & OUTPUT_ST )
             {
                 args->str.l = 0;
@@ -650,7 +658,7 @@ static void flush_viterbi(args_t *args, int ismpl)
         for (j=0; j<nsites; j++)
         {
             int state = vpath[j*2]==STATE_AZ ? 1 : 0;
-            double *pval = fwd + j*2;
+            double *pval = &HMM_PPROB(fwd,2,j,0);
             args->str.l = 0;
             ksprintf(&args->str, "ROH\t%s\t%s\t%d\t%d\t%.1f\n", name,chr,smpl->sites[ioff+j]+1, state, phred_score(1.0-pval[state]));
             if ( bgzf_write(args->out, args->str.s, args->str.l) != args->str.l ) error("Error writing %s: %s\n", args->output_fname, strerror(errno));
@@ -677,9 +685,9 @@ int read_AF(bcf_sr_regions_t *tgt, bcf1_t *line, double *alt_freq)
         str++;
     }
     *alt_freq = strtod(str, &tmp);
-    if ( *tmp && !isspace(*tmp) )
+    if ( *tmp && !isspace_c(*tmp) )
     {
-        if ( str[0]=='.' && (!str[1] || isspace(str[1])) ) return -1; // missing value
+        if ( str[0]=='.' && (!str[1] || isspace_c(str[1])) ) return -1; // missing value
         error("Could not parse: [%s]\n", tgt->line.s);
     }
     if ( *alt_freq<0 || *alt_freq>1 ) error("Could not parse AF: [%s]\n", tgt->line.s);
@@ -830,6 +838,7 @@ int process_line(args_t *args, bcf1_t *line, int ial)
     double alt_freq;
     int8_t *GTs = NULL;
     bcf_fmt_t *fmt_pl = NULL;
+    int no_alt = line->n_allele==1;
 
     // Set allele frequency
     int ret = 0, i,j;
@@ -837,10 +846,20 @@ int process_line(args_t *args, bcf1_t *line, int ial)
     {
         // Use an INFO tag provided by the user
         ret = bcf_get_info_float(args->hdr, line, args->af_tag, &args->AFs, &args->mAFs);
-        if ( ret>0 )
-            alt_freq = args->AFs[ial-1];
         if ( ret==-2 )
             error("Type mismatch for INFO/%s tag at %s:%"PRId64"\n", args->af_tag, bcf_seqname(args->hdr,line), (int64_t) line->pos+1);
+        if ( ial <= 0 || ial > ret ) ret = -1;  // INFO/AF missing or had no value for ial
+        else
+        {
+            float af = args->AFs[ial-1];
+            if ( bcf_float_is_missing(af) || bcf_float_is_vector_end(af) ) ret = -1;
+            else
+            {
+                if ( !isfinite(af) || af < 0 || af > 1 )
+                    error("Invalid INFO/%s frequency at %s:%"PRId64"\n", args->af_tag, bcf_seqname(args->hdr,line), (int64_t) line->pos+1);
+                alt_freq = af;
+            }
+        }
     }
     else if ( args->af_fname )
     {
@@ -890,9 +909,10 @@ int process_line(args_t *args, bcf1_t *line, int ial)
     else if ( alt_freq==0.0 ) { args->nno_af++; return -1; }
 
     int irr = bcf_alleles2gt(0,0), ira = bcf_alleles2gt(0,ial), iaa = bcf_alleles2gt(ial,ial);
-    if ( args->fake_PLs )
+    if ( args->fake_PLs || no_alt )
     {
         if ( !GTs ) GTs = get_GT(args, line);
+        if ( !GTs ) return -1;  // GT absent from this record, or unsupported ploidy
     }
     else
     {
@@ -907,13 +927,14 @@ int process_line(args_t *args, bcf1_t *line, int ial)
 
         // set P(D|G)
         double pdg[3];
-        if ( args->fake_PLs )
+        if ( args->fake_PLs || no_alt )     // either relying on GTs (-G), or was given --include-noalt and this site is ALT=.
         {
             int8_t *gt = GTs + 2*ismpl;
             if ( bcf_gt_is_missing(gt[0]) || bcf_gt_is_missing(gt[1]) ) continue;
 
             int a = bcf_gt_allele(gt[0]);
             int b = bcf_gt_allele(gt[1]);
+            if ( no_alt && !args->fake_PLs && (a!=0 || b!=0) ) continue;  // GT validity check, should never happen, or smpl not diploid
             if ( a!=b )
             {
                 pdg[0] = pdg[2] = args->unseen_PL;
@@ -956,6 +977,7 @@ int process_line(args_t *args, bcf1_t *line, int ial)
         if ( !sum ) continue;
         for (j=0; j<3; j++) pdg[j] /= sum;
         if ( args->skip_homref && pdg[0]>0.99 ) continue;
+        if ( no_alt && !args->fake_PLs ) args->nno_alt_used++;
 
         smpl_t *smpl = &args->smpl[i];
         smpl->nused++;
@@ -1073,43 +1095,53 @@ static void usage(args_t *args)
 {
     fprintf(stderr, "\n");
     fprintf(stderr, "About:   HMM model for detecting runs of autozygosity.\n");
+    fprintf(stderr, "         Uses FORMAT/PL genotype likelihoods by default, or FORMAT/GT with -G.\n");
     fprintf(stderr, "Usage:   bcftools roh [options] <in.vcf.gz>\n");
     fprintf(stderr, "\n");
     fprintf(stderr, "General Options:\n");
-    fprintf(stderr, "        --AF-dflt <float>              if AF is not known, use this allele frequency [skip]\n");
-    fprintf(stderr, "        --AF-tag <TAG>                 use TAG for allele frequency\n");
-    fprintf(stderr, "        --AF-file <file>               read allele frequencies from file (CHR\\tPOS\\tREF,ALT\\tAF)\n");
-    fprintf(stderr, "    -b  --buffer-size <int[,int]>      buffer size and the number of overlapping sites, 0 for unlimited [0]\n");
-    fprintf(stderr, "                                           If the first number is negative, it is interpreted as the maximum memory to\n");
-    fprintf(stderr, "                                           use, in MB. The default overlap is set to roughly 1%% of the buffer size.\n");
-    fprintf(stderr, "    -e, --estimate-AF [TAG],<file>     estimate AF from FORMAT/TAG (GT or PL) of all samples (\"-\") or samples listed\n");
-    fprintf(stderr, "                                            in <file>. If TAG is not given, the frequency is estimated from GT by default\n");
-    fprintf(stderr, "        --exclude <expr>               exclude sites for which the expression is true\n");
-    fprintf(stderr, "    -G, --GTs-only <float>             use GTs and ignore PLs, instead using <float> for PL of the two least likely genotypes.\n");
-    fprintf(stderr, "                                           Safe value to use is 30 to account for GT errors.\n");
-    fprintf(stderr, "        --include <expr>               select sites for which the expression is true\n");
-    fprintf(stderr, "    -i, --ignore-homref                skip hom-ref genotypes (0/0)\n");
-    fprintf(stderr, "        --include-noalt                include sites with no ALT allele (ignored by default)\n");
-    fprintf(stderr, "    -I, --skip-indels                  skip indels as their genotypes are enriched for errors\n");
-    fprintf(stderr, "    -m, --genetic-map <file>           genetic map in IMPUTE2 format, single file or mask, where string \"{CHROM}\"\n");
-    fprintf(stderr, "                                           is replaced with chromosome name\n");
-    fprintf(stderr, "    -M, --rec-rate <float>             constant recombination rate per bp\n");
-    fprintf(stderr, "    -o, --output <file>                write output to a file [standard output]\n");
-    fprintf(stderr, "    -O, --output-type [srz]            output s:per-site, r:regions, z:compressed [sr]\n");
-    fprintf(stderr, "    -r, --regions <region>             restrict to comma-separated list of regions\n");
-    fprintf(stderr, "    -R, --regions-file <file>          restrict to regions listed in a file\n");
-    fprintf(stderr, "        --regions-overlap 0|1|2        Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1]\n");
-    fprintf(stderr, "    -s, --samples <list>               list of samples to analyze [all samples]\n");
-    fprintf(stderr, "    -S, --samples-file <file>          file of samples to analyze [all samples]\n");
-    fprintf(stderr, "    -t, --targets <region>             similar to -r but streams rather than index-jumps\n");
-    fprintf(stderr, "    -T, --targets-file <file>          similar to -R but streams rather than index-jumps\n");
-    fprintf(stderr, "        --targets-overlap 0|1|2        Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0]\n");
-    fprintf(stderr, "        --threads <int>                use multithreading with <int> worker threads [0]\n");
+    fprintf(stderr, "        --AF-dflt FLOAT              If AF is not known, use this allele frequency [skip]\n");
+    fprintf(stderr, "        --AF-tag TAG                 Use TAG for allele frequency\n");
+    fprintf(stderr, "        --AF-file FILE               read allele frequencies from file (CHR\\tPOS\\tREF,ALT\\tAF)\n");
+    fprintf(stderr, "    -b  --buffer-size INT[,INT]      Buffer size and the number of overlapping sites, 0 for unlimited [0]\n");
+    fprintf(stderr, "                                       If the first number is negative, it is interpreted as the maximum memory to\n");
+    fprintf(stderr, "                                       use, in MB. The default overlap is set to roughly 1%% of the buffer size.\n");
+    fprintf(stderr, "    -e, --estimate-AF [TAG],FILE     Estimate AF from FORMAT/TAG (GT or PL) of all samples (\"-\") or samples listed\n");
+    fprintf(stderr, "                                       in FILE. If TAG is not given, the frequency is estimated from GT by default\n");
+    fprintf(stderr, "        --exclude EXPR               Exclude sites for which the expression is true\n");
+    fprintf(stderr, "    -G, --GTs-only FLOAT             Use GTs and ignore PLs, instead using FLOAT for PL of the two least likely genotypes.\n");
+    fprintf(stderr, "                                       Safe value to use is 30 to account for GT errors.\n");
+    fprintf(stderr, "        --include EXPR               Select sites for which the expression is true\n");
+    fprintf(stderr, "    -i, --ignore-homref              Skip hom-ref genotypes (0/0)\n");
+    fprintf(stderr, "        --include-noalt              Include sites with no ALT allele (ignored by default)\n");
+    fprintf(stderr, "        --noalt-PL FLOAT             Assumed PL of unseen genotypes at --include-noalt sites, ignored with -G [30]\n");
+    fprintf(stderr, "    -I, --skip-indels                Skip indels as their genotypes are enriched for errors\n");
+    fprintf(stderr, "    -m, --genetic-map FILE           Genetic map in IMPUTE2 format, single file or mask, where string \"{CHROM}\"\n");
+    fprintf(stderr, "                                       is replaced with chromosome name\n");
+    fprintf(stderr, "    -M, --rec-rate FLOAT             Constant recombination rate per bp\n");
+    fprintf(stderr, "    -o, --output FILE                Write output to a file [standard output]\n");
+    fprintf(stderr, "    -O, --output-type [srz]          Output s:per-site, r:regions, z:compressed [sr]\n");
+    fprintf(stderr, "    -r, --regions REGION             Restrict to comma-separated list of regions\n");
+    fprintf(stderr, "    -R, --regions-file FILE          Restrict to regions listed in a file\n");
+    fprintf(stderr, "        --regions-overlap 0|1|2      include if POS in the region (0), record overlaps (1), variant overlaps (2) [1]\n");
+    fprintf(stderr, "    -s, --samples LIST               List of samples to analyze [all samples]\n");
+    fprintf(stderr, "    -S, --samples-file FILE          File of samples to analyze [all samples]\n");
+    fprintf(stderr, "    -t, --targets REGION             Similar to -r but streams rather than index-jumps\n");
+    fprintf(stderr, "    -T, --targets-file FILE          Similar to -R but streams rather than index-jumps\n");
+    fprintf(stderr, "        --targets-overlap 0|1|2      Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0]\n");
+    fprintf(stderr, "        --threads INT                Use multithreading with <int> worker threads [0]\n");
+    fprintf(stderr, "    -v, --verbosity INT              Verbosity level\n");
     fprintf(stderr, "\n");
     fprintf(stderr, "HMM Options:\n");
-    fprintf(stderr, "    -a, --hw-to-az <float>             P(AZ|HW) transition probability from HW (Hardy-Weinberg) to AZ (autozygous) state [6.7e-8]\n");
-    fprintf(stderr, "    -H, --az-to-hw <float>             P(HW|AZ) transition probability from AZ to HW state [5e-9]\n");
-    fprintf(stderr, "    -V, --viterbi-training <float>     estimate HMM parameters, <float> is the convergence threshold, e.g. 1e-10 (experimental)\n");
+    fprintf(stderr, "    -a, --hw-to-az FLOAT             P(AZ|HW) transition probability from HW (Hardy-Weinberg) to AZ (autozygous) state [6.7e-8]\n");
+    fprintf(stderr, "    -H, --az-to-hw FLOAT             P(HW|AZ) transition probability from AZ to HW state [5e-9]\n");
+    fprintf(stderr, "    -V, --viterbi-training FLOAT     Estimate HMM parameters, FLOAT is the convergence threshold, e.g. 1e-10 (experimental)\n");
+    fprintf(stderr, "\n");
+    fprintf(stderr, "Example:\n");
+    fprintf(stderr, "   # Find RoH regions assuming default allele frequency 0.4\n");
+    fprintf(stderr, "   bcftools roh -G30 --AF-dflt 0.4 test.vcf -o out.txt\n");
+    fprintf(stderr, "\n");
+    fprintf(stderr, "   # Create HTML/JavaScript visualization with the accompanied roh-viz script\n");
+    fprintf(stderr, "   misc/roh-viz -i out.txt -v test.vcf -o out.html\n");
     fprintf(stderr, "\n");
     exit(1);
 }
@@ -1123,6 +1155,7 @@ int main_vcfroh(int argc, char *argv[])
     args->t2AZ    = 6.7e-8;
     args->t2HW    = 5e-9;
     args->rec_rate = 0;
+    args->unseen_PL = 1e-3;
     int regions_is_file = 0, targets_is_file = 0;
     int regions_overlap = 1;
     int targets_overlap = 0;
@@ -1135,6 +1168,7 @@ int main_vcfroh(int argc, char *argv[])
         {"include",1,0,3},
         {"exclude",1,0,4},
         {"include-noalt",0,0,5},
+        {"noalt-PL",required_argument,NULL,8},
         {"buffer-size",1,0,'b'},
         {"ignore-homref",0,0,'i'},
         {"estimate-AF",1,0,'e'},
@@ -1156,13 +1190,17 @@ int main_vcfroh(int argc, char *argv[])
         {"rec-rate",1,0,'M'},
         {"skip-indels",0,0,'I'},
         {"threads",1,0,9},
+        {"verbosity",required_argument,NULL,'v'},
         {0,0,0,0}
     };
 
     int naf_opts = 0;
     char *tmp;
-    while ((c = getopt_long(argc, argv, "h?r:R:t:T:H:a:s:S:m:M:G:Ia:e:V:b:O:o:i",loptions,NULL)) >= 0) {
+    while ((c = getopt_long(argc, argv, "h?r:R:t:T:H:a:s:S:m:M:G:Ia:e:V:b:O:o:iv:",loptions,NULL)) >= 0) {
         switch (c) {
+            case 'v':
+                if ( apply_verbosity(optarg) < 0 ) error("Could not parse argument: --verbosity %s\n", optarg);
+                break;
             case 0: args->af_tag = optarg; naf_opts++; break;
             case 1: args->af_fname = optarg; naf_opts++; break;
             case 2:
@@ -1218,6 +1256,14 @@ int main_vcfroh(int argc, char *argv[])
             case  7 :
                 regions_overlap = parse_overlap_option(optarg);
                 if ( regions_overlap < 0 ) error("Could not parse: --regions-overlap %s\n",optarg);
+                break;
+            case  8 :
+                {
+                    double pl = strtod(optarg,&tmp);
+                    if ( tmp==optarg || *tmp || !isfinite(pl) || pl<3 )
+                        error("Expected a finite value >= 3 for --noalt-PL: %s\n", optarg);
+                    if ( !args->fake_PLs ) args->unseen_PL = pow(10,-pl/10.);  // -G takes precedence
+                }
                 break;
             case  9 : args->n_threads = strtol(optarg, 0, 0); break;
             case 'V':
@@ -1288,6 +1334,8 @@ int main_vcfroh(int argc, char *argv[])
     else
         fprintf(stderr,"Number of lines total/processed: %d/%d\n", args->ntot,nmin);
     fprintf(stderr,"Number of lines filtered/no AF/no alt/multiallelic/dup: %d/%d/%d/%d/%d\n", args->nfiltered,args->nno_af,args->nno_alt,args->nmultiallelic,args->ndup);
+    if ( args->include_noalt_sites && !args->fake_PLs )
+        fprintf(stderr,"Number of no-ALT observations with assumed confidence: %d\n", args->nno_alt_used);
     if ( nmin==0 )
     {
         fprintf(stderr,"No usable sites were found.\n");

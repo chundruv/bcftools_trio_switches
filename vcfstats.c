@@ -1,6 +1,6 @@
 /*  vcfstats.c -- Produces stats which can be plotted using plot-vcfstats.
 
-    Copyright (C) 2012-2023 Genome Research Ltd.
+    Copyright (C) 2012-2026 Genome Research Ltd.
 
     Author: Petr Danecek <pd3@sanger.ac.uk>
 
@@ -37,6 +37,7 @@ THE SOFTWARE.  */
 #include <htslib/synced_bcf_reader.h>
 #include <htslib/vcfutils.h>
 #include <htslib/faidx.h>
+#include <htslib/hts_endian.h>
 #include <inttypes.h>
 #include "bcftools.h"
 #include "filter.h"
@@ -309,6 +310,12 @@ int indel_ctx_type(indel_ctx_t *ctx, char *chr, int pos, char *ref, char *alt, i
 
     int i, fai_ref_len;
     char *fai_ref = faidx_fetch_seq(ctx->ref, chr, pos-1, pos+win_size, &fai_ref_len);
+    if ( !fai_ref )
+    {
+        *nrep = 0;
+        *nlen = 0;
+        return alt_len - ref_len;
+    }
     for (i=0; i<fai_ref_len; i++)
         if ( (int)fai_ref[i]>96 ) fai_ref[i] -= 32;
 
@@ -408,7 +415,8 @@ static void init_user_stats(args_t *args, bcf_hdr_t *hdr, stats_t *stats)
 {
     stats->nusr = args->nusr;
     stats->usr = (user_stats_t*)malloc(sizeof(user_stats_t)*args->nusr);
-    memcpy(stats->usr,args->usr,args->nusr*sizeof(user_stats_t));
+    if (args->nusr)
+        memcpy(stats->usr,args->usr,args->nusr*sizeof(user_stats_t));
     int i;
     for (i=0; i<stats->nusr; i++)
     {
@@ -892,19 +900,20 @@ static inline int get_ad(bcf1_t *line, bcf_fmt_t *ad_fmt_ptr, int ismpl, int *ia
 {
     int iv, ad = 0;
     *ial = 0;
-    #define BRANCH_INT(type_t,missing,vector_end) { \
-        type_t *ptr = (type_t *) (ad_fmt_ptr->p + ad_fmt_ptr->size*ismpl); \
+    #define BRANCH_INT(type_t,convert,missing,vector_end) { \
+        uint8_t *x = ad_fmt_ptr->p + ad_fmt_ptr->size*ismpl; \
         for (iv=1; iv<ad_fmt_ptr->n && iv<line->n_allele; iv++) \
         { \
-            if ( ptr[iv]==vector_end ) break; \
-            if ( ptr[iv]==missing ) continue; \
-            if ( ad < ptr[iv] ) { ad = ptr[iv]; *ial = iv; }\
+            type_t val = convert(&x[iv * sizeof(type_t)]); \
+            if ( val==vector_end ) break; \
+            if ( val==missing ) continue; \
+            if ( ad < val ) { ad = val; *ial = iv; }\
         } \
     }
     switch (ad_fmt_ptr->type) {
-        case BCF_BT_INT8:  BRANCH_INT(int8_t,  bcf_int8_missing, bcf_int8_vector_end); break;
-        case BCF_BT_INT16: BRANCH_INT(int16_t, bcf_int16_missing, bcf_int16_vector_end); break;
-        case BCF_BT_INT32: BRANCH_INT(int32_t, bcf_int32_missing, bcf_int32_vector_end); break;
+        case BCF_BT_INT8:  BRANCH_INT(int8_t,  le_to_i8,  bcf_int8_missing, bcf_int8_vector_end); break;
+        case BCF_BT_INT16: BRANCH_INT(int16_t, le_to_i16, bcf_int16_missing, bcf_int16_vector_end); break;
+        case BCF_BT_INT32: BRANCH_INT(int32_t, le_to_i32, bcf_int32_missing, bcf_int32_vector_end); break;
         default: fprintf(stderr, "[E::%s] todo: %d\n", __func__, ad_fmt_ptr->type); exit(1); break;
     }
     #undef BRANCH_INT
@@ -912,16 +921,16 @@ static inline int get_ad(bcf1_t *line, bcf_fmt_t *ad_fmt_ptr, int ismpl, int *ia
 }
 static inline int get_iad(bcf1_t *line, bcf_fmt_t *ad_fmt_ptr, int ismpl, int ial)
 {
-    #define BRANCH_INT(type_t,missing,vector_end) { \
-        type_t *ptr = (type_t *) (ad_fmt_ptr->p + ad_fmt_ptr->size*ismpl); \
-        if ( ptr[ial]==vector_end ) return 0; \
-        if ( ptr[ial]==missing ) return 0; \
-        return ptr[ial]; \
+    #define BRANCH_INT(type_t,convert,missing,vector_end) { \
+        type_t val = convert(ad_fmt_ptr->p + ad_fmt_ptr->size*ismpl + ial*sizeof(type_t)); \
+        if ( val==vector_end ) return 0; \
+        if ( val==missing ) return 0; \
+        return val; \
     }
     switch (ad_fmt_ptr->type) {
-        case BCF_BT_INT8:  BRANCH_INT(int8_t,  bcf_int8_missing, bcf_int8_vector_end); break;
-        case BCF_BT_INT16: BRANCH_INT(int16_t, bcf_int16_missing, bcf_int16_vector_end); break;
-        case BCF_BT_INT32: BRANCH_INT(int32_t, bcf_int32_missing, bcf_int32_vector_end); break;
+        case BCF_BT_INT8:  BRANCH_INT(int8_t,  le_to_i8,  bcf_int8_missing, bcf_int8_vector_end); break;
+        case BCF_BT_INT16: BRANCH_INT(int16_t, le_to_i16, bcf_int16_missing, bcf_int16_vector_end); break;
+        case BCF_BT_INT32: BRANCH_INT(int32_t, le_to_i32, bcf_int32_missing, bcf_int32_vector_end); break;
         default: fprintf(stderr, "[E::%s] todo: %d\n", __func__, ad_fmt_ptr->type); exit(1); break;
     }
     #undef BRANCH_INT
@@ -950,15 +959,15 @@ static inline int calc_sample_depth(args_t *args, int ismpl, bcf_fmt_t *ad_fmt_p
 {
     if ( dp_fmt_ptr )
     {
-        #define BRANCH_INT(type_t,missing,vector_end) { \
-            type_t *ptr = (type_t *) (dp_fmt_ptr->p + dp_fmt_ptr->size*ismpl); \
-            if ( *ptr==missing || *ptr==vector_end ) return -1; \
-            return *ptr; \
+        #define BRANCH_INT(type_t,convert,missing,vector_end) { \
+            type_t val = convert(dp_fmt_ptr->p + dp_fmt_ptr->size*ismpl); \
+            if ( val==missing || val==vector_end ) return -1; \
+            return val; \
         }
         switch (dp_fmt_ptr->type) {
-            case BCF_BT_INT8:  BRANCH_INT(int8_t,  bcf_int8_missing, bcf_int8_vector_end); break;
-            case BCF_BT_INT16: BRANCH_INT(int16_t, bcf_int16_missing, bcf_int16_vector_end); break;
-            case BCF_BT_INT32: BRANCH_INT(int32_t, bcf_int32_missing, bcf_int32_vector_end); break;
+            case BCF_BT_INT8:  BRANCH_INT(int8_t,  le_to_i8,  bcf_int8_missing, bcf_int8_vector_end); break;
+            case BCF_BT_INT16: BRANCH_INT(int16_t, le_to_i16, bcf_int16_missing, bcf_int16_vector_end); break;
+            case BCF_BT_INT32: BRANCH_INT(int32_t, le_to_i32, bcf_int32_missing, bcf_int32_vector_end); break;
             default: fprintf(stderr, "[E::%s] todo: %d\n", __func__, dp_fmt_ptr->type); exit(1); break;
         }
         #undef BRANCH_INT
@@ -966,20 +975,21 @@ static inline int calc_sample_depth(args_t *args, int ismpl, bcf_fmt_t *ad_fmt_p
     if ( ad_fmt_ptr )
     {
         int iv, dp = 0, has_value = 0;
-        #define BRANCH_INT(type_t,missing,vector_end) { \
-            type_t *ptr = (type_t *) (ad_fmt_ptr->p + ad_fmt_ptr->size*ismpl); \
+        #define BRANCH_INT(type_t,convert,missing,vector_end) { \
+            uint8_t *x = ad_fmt_ptr->p + ad_fmt_ptr->size*ismpl; \
             for (iv=0; iv<ad_fmt_ptr->n; iv++) \
             { \
-                if ( ptr[iv]==vector_end ) break; \
-                if ( ptr[iv]==missing ) continue; \
+                type_t val = convert(&x[iv * sizeof(type_t)]); \
+                if ( val==vector_end ) break; \
+                if ( val==missing ) continue; \
                 has_value = 1; \
-                dp += ptr[iv]; \
+                dp += val; \
             } \
         }
         switch (ad_fmt_ptr->type) {
-            case BCF_BT_INT8:  BRANCH_INT(int8_t,  bcf_int8_missing, bcf_int8_vector_end); break;
-            case BCF_BT_INT16: BRANCH_INT(int16_t, bcf_int16_missing, bcf_int16_vector_end); break;
-            case BCF_BT_INT32: BRANCH_INT(int32_t, bcf_int32_missing, bcf_int32_vector_end); break;
+            case BCF_BT_INT8:  BRANCH_INT(int8_t,  le_to_i8,  bcf_int8_missing, bcf_int8_vector_end); break;
+            case BCF_BT_INT16: BRANCH_INT(int16_t, le_to_i16, bcf_int16_missing, bcf_int16_vector_end); break;
+            case BCF_BT_INT32: BRANCH_INT(int32_t, le_to_i32, bcf_int32_missing, bcf_int32_vector_end); break;
             default: fprintf(stderr, "[E::%s] todo: %d\n", __func__, ad_fmt_ptr->type); exit(1); break;
         }
         #undef BRANCH_INT
@@ -1102,8 +1112,10 @@ static void do_sample_stats(args_t *args, stats_t *stats, bcf_sr_t *reader, int 
     int is;
     for (is=0; is<args->files->n_smpl; is++)
     {
+        int ismpl = reader->samples[is];    // VCF column index for this sample after possible reordering
+
         // Determine depth
-        int dp = calc_sample_depth(args,is,ad_fmt_ptr,dp_fmt_ptr);
+        int dp = calc_sample_depth(args,ismpl,ad_fmt_ptr,dp_fmt_ptr);
         if ( dp>0 )
         {
             (*idist(&stats->dp, dp))++;
@@ -1115,7 +1127,7 @@ static void do_sample_stats(args_t *args, stats_t *stats, bcf_sr_t *reader, int 
         int ial, jal, gt=GT_UNKN;
         if ( gt_fmt_ptr )
         {
-            gt = bcf_gt_type(gt_fmt_ptr, reader->samples[is], &ial, &jal);
+            gt = bcf_gt_type(gt_fmt_ptr, ismpl, &ial, &jal);
             sample_gt_stats(args,stats,line,is,gt,ial,jal);
         }
 
@@ -1125,12 +1137,12 @@ static void do_sample_stats(args_t *args, stats_t *stats, bcf_sr_t *reader, int 
             float iad = 0, jad = 0;
             if ( gt==GT_UNKN )    // GT not available
             {
-                iad = get_ad(line,ad_fmt_ptr,is,&ial);
+                iad = get_ad(line,ad_fmt_ptr,ismpl,&ial);
             }
             else if ( gt!=GT_UNKN )
             {
-                iad = ial==0 ? 0 : get_iad(line,ad_fmt_ptr,is,ial);
-                jad = jal==0 ? 0 : get_iad(line,ad_fmt_ptr,is,jal);
+                iad = ial==0 ? 0 : get_iad(line,ad_fmt_ptr,ismpl,ial);
+                jad = jal==0 ? 0 : get_iad(line,ad_fmt_ptr,ismpl,jal);
             }
             if ( iad )
             {
@@ -1295,9 +1307,10 @@ static void do_vcf_stats(args_t *args)
         if ( files->n_smpl )
             do_sample_stats(args, stats, reader, ret);
 
-        if ( bcf_get_info_int32(reader->header,line,"DP",&args->iarr,&args->miarr)==1 )
+        if ( bcf_get_info_int32(reader->header,line,"DP",&args->iarr,&args->miarr)==1 && args->iarr[0]!=bcf_int32_missing )
             (*idist(&stats->dp_sites, args->iarr[0]))++;
     }
+    if ( files->errnum ) error("Error: %s\n", bcf_sr_strerror(files->errnum));
 }
 
 static void print_header(args_t *args)
@@ -1376,7 +1389,10 @@ static void print_stats(args_t *args)
         printf("SN\t%d\tnumber of multiallelic sites:\t%"PRIu64"\n", id, stats->n_mals);
         printf("SN\t%d\tnumber of multiallelic SNP sites:\t%"PRIu64"\n", id, stats->n_snp_mals);
     }
-    printf("# TSTV, transitions/transversions:\n# TSTV\t[2]id\t[3]ts\t[4]tv\t[5]ts/tv\t[6]ts (1st ALT)\t[7]tv (1st ALT)\t[8]ts/tv (1st ALT)\n");
+    printf("# TSTV, transitions/transversions\n"
+           "#   - transitions, see https://en.wikipedia.org/wiki/Transition_(genetics)\n"
+           "#   - transversions, see https://en.wikipedia.org/wiki/Transversion\n");
+    printf("# TSTV\t[2]id\t[3]ts\t[4]tv\t[5]ts/tv\t[6]ts (1st ALT)\t[7]tv (1st ALT)\t[8]ts/tv (1st ALT)\n");
     for (id=0; id<args->nstats; id++)
     {
         stats_t *stats = &args->stats[id];
@@ -1396,7 +1412,9 @@ static void print_stats(args_t *args)
     }
     if ( args->indel_ctx )
     {
-        printf("# ICS, Indel context summary:\n# ICS\t[2]id\t[3]repeat-consistent\t[4]repeat-inconsistent\t[5]not applicable\t[6]c/(c+i) ratio\n");
+        printf("# ICS, Indel context:\n"
+               "#   - repeat-consistent, inconsistent and n/a: experimental and useless stats [DEPRECATED]\n");
+        printf("# ICS\t[2]id\t[3]repeat-consistent\t[4]repeat-inconsistent\t[5]not applicable\t[6]c/(c+i) ratio\n");
         for (id=0; id<args->nstats; id++)
         {
             int nc = 0, ni = 0, na = args->stats[id].n_repeat_na;
@@ -1407,7 +1425,9 @@ static void print_stats(args_t *args)
             }
             printf("ICS\t%d\t%d\t%d\t%d\t%.4f\n", id, nc,ni,na,nc+ni ? (float)nc/(nc+ni) : 0.0);
         }
-        printf("# ICL, Indel context by length:\n# ICL\t[2]id\t[3]length of repeat element\t[4]repeat-consistent deletions)\t[5]repeat-inconsistent deletions\t[6]consistent insertions\t[7]inconsistent insertions\t[8]c/(c+i) ratio\n");
+        printf("# ICL, Indel context by length:\n"
+               "#   - repeat-consistent, inconsistent and n/a: experimental and useless stats [DEPRECATED]\n");
+        printf("# ICL\t[2]id\t[3]length of repeat element\t[4]repeat-consistent deletions)\t[5]repeat-inconsistent deletions\t[6]consistent insertions\t[7]inconsistent insertions\t[8]c/(c+i) ratio\n");
         for (id=0; id<args->nstats; id++)
         {
             for (i=1; i<IRC_RLEN; i++)
@@ -1419,7 +1439,12 @@ static void print_stats(args_t *args)
             }
         }
     }
-    printf("# SiS, Singleton stats:\n# SiS\t[2]id\t[3]allele count\t[4]number of SNPs\t[5]number of transitions\t[6]number of transversions\t[7]number of indels\t[8]repeat-consistent\t[9]repeat-inconsistent\t[10]not applicable\n");
+    printf("# SiS, Singleton stats:\n"
+           "#   - allele count, i.e. the number of singleton genotypes (AC=1)\n"
+           "#   - number of transitions, see above\n"
+           "#   - number of transversions, see above\n"
+           "#   - repeat-consistent, inconsistent and n/a: experimental and useless stats [DEPRECATED]\n");
+    printf("# SiS\t[2]id\t[3]allele count\t[4]number of SNPs\t[5]number of transitions\t[6]number of transversions\t[7]number of indels\t[8]repeat-consistent\t[9]repeat-inconsistent\t[10]not applicable\n");
     for (id=0; id<args->nstats; id++)
     {
         stats_t *stats = &args->stats[id];
@@ -1516,7 +1541,7 @@ static void print_stats(args_t *args)
             {
                 if ( usr->vals_ts[j]+usr->vals_tv[j] == 0 ) continue;   // skip empty bins
                 float val = usr->min + (usr->max - usr->min)*j/(usr->nbins-1);
-                const char *fmt = usr->type==BCF_HT_REAL ? "USR:%s/%d\t%d\t%e\t%"PRIu64"\t%"PRIu64"\t%"PRIu64"\n" : "USR:%s/%d\t%d\t%.0f\t%"PRIu64"\t%"PRIu64"\t%"PRIu64"\n";
+                const char * const fmt = usr->type==BCF_HT_REAL ? "USR:%s/%d\t%d\t%e\t%"PRIu64"\t%"PRIu64"\t%"PRIu64"\n" : "USR:%s/%d\t%d\t%.0f\t%"PRIu64"\t%"PRIu64"\t%"PRIu64"\n";
                 printf(fmt,usr->tag,usr->idx,id,val,usr->vals_ts[j]+usr->vals_tv[j],usr->vals_ts[j],usr->vals_tv[j]);
             }
         }
@@ -1734,6 +1759,13 @@ static void print_stats(args_t *args)
         }
     }
 
+    printf("# DP, depth:\n"
+           "#   - set id, see above\n"
+           "#   - the depth bin, corresponds to the depth (unless --depth was given)\n"
+           "#   - number of genotypes with this depth (zero unless -s/-S was given)\n"
+           "#   - fraction of genotypes with this depth (zero unless -s/-S was given)\n"
+           "#   - number of sites with this depth\n"
+           "#   - fraction of sites with this depth\n");
     printf("# DP, Depth distribution\n# DP\t[2]id\t[3]bin\t[4]number of genotypes\t[5]fraction of genotypes (%%)\t[6]number of sites\t[7]fraction of sites (%%)\n");
     for (id=0; id<args->nstats; id++)
     {
@@ -1883,7 +1915,7 @@ static void usage(void)
     fprintf(stderr, "    -u, --user-tstv TAG[:min:max:n]  Collect Ts/Tv stats for any tag using the given binning [0:1:100]\n");
     fprintf(stderr, "                                       A subfield can be selected as e.g. 'PV4[0]', here the first value of the PV4 tag\n");
     fprintf(stderr, "        --threads INT                Use multithreading with <int> worker threads [0]\n");
-    fprintf(stderr, "    -v, --verbose                    Produce verbose per-site and per-sample output\n");
+    fprintf(stderr, "    -v, --verbosity INT              Verbosity level\n");
     fprintf(stderr, "\n");
     exit(1);
 }
@@ -1911,7 +1943,8 @@ int main_vcfstats(int argc, char *argv[])
         {"regions",1,0,'r'},
         {"regions-file",1,0,'R'},
         {"regions-overlap",required_argument,NULL,3},
-        {"verbose",0,0,'v'},
+        {"verbose",optional_argument,0,'v'},
+        {"verbosity",optional_argument,0,'v'},
         {"depth",1,0,'d'},
         {"apply-filters",1,0,'f'},
         {"exons",1,0,'E'},
@@ -1926,7 +1959,7 @@ int main_vcfstats(int argc, char *argv[])
         {"threads",1,0,9},
         {0,0,0,0}
     };
-    while ((c = getopt_long(argc, argv, "hc:r:R:e:s:S:d:i:t:T:F:f:1u:vIE:",loptions,NULL)) >= 0) {
+    while ((c = getopt_long(argc, argv, "hc:r:R:e:s:S:d:i:t:T:F:f:1u:v::IE:",loptions,NULL)) >= 0) {
         switch (c) {
             case  1 : args->af_bins_list = optarg; break;
             case  2 : args->af_tag = optarg; break;
@@ -1945,7 +1978,16 @@ int main_vcfstats(int argc, char *argv[])
                 else if ( !strcmp(optarg,"none") ) args->files->collapse = COLLAPSE_NONE;
                 else error("The --collapse string \"%s\" not recognised.\n", optarg);
                 break;
-            case 'v': args->verbose_sites = 1; break;
+            case 'v':
+                if ( !optarg ) args->verbose_sites = 1;
+                else
+                {
+                    char *tmp;
+                    args->verbose_sites = strtol(optarg,&tmp,10);
+                    if ( *tmp || args->verbose_sites<0 ) error("Could not parse argument: --verbosity %s\n", optarg);
+                    if ( args->verbose_sites > 3 ) hts_verbose = args->verbose_sites;
+                }
+                break;
             case 'd':
                 if ( sscanf(optarg,"%d,%d,%d",&args->dp_min,&args->dp_max,&args->dp_step)!=3 )
                     error("Could not parse --depth %s\n", optarg);

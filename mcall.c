@@ -1,6 +1,6 @@
 /*  mcall.c -- multiallelic and rare variant calling.
 
-    Copyright (C) 2012-2022 Genome Research Ltd.
+    Copyright (C) 2012-2026 Genome Research Ltd.
 
     Author: Petr Danecek <pd3@sanger.ac.uk>
 
@@ -30,6 +30,9 @@ THE SOFTWARE.  */
 #include <htslib/khash_str2int.h>
 #include "call.h"
 #include "prob1.h"
+
+// Avoid having to include all of bcftools.h
+static inline int isspace_c(char c) { return isspace((unsigned char) c); }
 
 // Using priors for GTs does not seem to be mathematically justified. Although
 // it seems effective in removing false calls, it also flips a significant
@@ -308,10 +311,10 @@ static void init_sample_groups(call_t *call)
         for (i=0; i<nlines; i++)
         {
             char *ptr = lines[i];
-            while ( *ptr && !isspace(*ptr) ) ptr++;
+            while ( *ptr && !isspace_c(*ptr) ) ptr++;
             if ( !*ptr ) error("Could not parse the line in %s, expected a sample name followed by tab and a population name: %s\n",call->sample_groups,lines[i]);
             char *tmp = ptr;
-            while ( *ptr && isspace(*ptr) ) ptr++;
+            while ( *ptr && isspace_c(*ptr) ) ptr++;
             if ( !*ptr ) error("Could not parse the line in %s, expected a sample name followed by tab and a population name: %s\n",call->sample_groups,lines[i]);
             *tmp = 0;
             int ismpl = bcf_hdr_id2int(call->hdr, BCF_DT_SAMPLE, lines[i]);
@@ -389,7 +392,7 @@ void mcall_init(call_t *call)
     bcf_hdr_append(call->hdr,"##INFO=<ID=AC,Number=A,Type=Integer,Description=\"Allele count in genotypes for each ALT allele, in the same order as listed\">");
     bcf_hdr_append(call->hdr,"##INFO=<ID=AN,Number=1,Type=Integer,Description=\"Total number of alleles in called genotypes\">");
     bcf_hdr_append(call->hdr,"##INFO=<ID=DP4,Number=4,Type=Integer,Description=\"Number of high-quality ref-forward , ref-reverse, alt-forward and alt-reverse bases\">");
-    bcf_hdr_append(call->hdr,"##INFO=<ID=MQ,Number=1,Type=Integer,Description=\"Average mapping quality\">");
+    bcf_hdr_append(call->hdr,"##INFO=<ID=MQ,Number=1,Type=Float,Description=\"Average mapping quality\">");
     if ( call->output_tags & CALL_FMT_PV4 )
         bcf_hdr_append(call->hdr,"##INFO=<ID=PV4,Number=4,Type=Float,Description=\"P-values for strand bias, baseQ bias, mapQ bias and tail distance bias\">\n");
 
@@ -444,7 +447,7 @@ void mcall_destroy(call_t *call)
 // qual calculation is not affected.
 // Missing values are replaced by generic likelihoods when X (unseen allele) is
 // present.
-// NB: While the -m callig model uses the pdgs in canonical order,
+// NB: While the -m calling model uses the pdgs in canonical order,
 // the original samtools -c calling code uses pdgs in reverse order (AA comes
 // first, RR last).
 // NB: Ploidy is not taken into account here, which is incorrect.
@@ -792,7 +795,7 @@ static void mcall_call_genotypes(call_t *call, int nals_ori, smpl_grp_t *grp)
         double best_lk = 0;
         for (ia=0; ia<nals_ori; ia++)
         {
-            if ( !(grp->als & 1<<ia) ) continue;    // ia-th allele not in the final selection, skip
+            if ( call->als_map[ia]<0 || !(grp->als & 1U<<ia) ) continue;    // ia-th allele not selected, skip
             int iaa = (ia+1)*(ia+2)/2-1;                // PL index of the ia/ia genotype
             double lk = ploidy==2 ? pdg[iaa]*grp->qsum[ia]*grp->qsum[ia] : pdg[iaa]*grp->qsum[ia];
             #if USE_PRIOR_FOR_GTS
@@ -811,11 +814,11 @@ static void mcall_call_genotypes(call_t *call, int nals_ori, smpl_grp_t *grp)
             gts[1] = gts[0];
             for (ia=0; ia<nals_ori; ia++)
             {
-                if ( !(grp->als & 1<<ia) ) continue;
+                if ( call->als_map[ia]<0 || !(grp->als & 1U<<ia) ) continue;
                 int iaa = (ia+1)*(ia+2)/2-1;
                 for (ib=0; ib<ia; ib++)
                 {
-                    if ( !(grp->als & 1<<ib) ) continue;
+                    if ( call->als_map[ib]<0 || !(grp->als & 1U<<ib) ) continue;
                     int iab = iaa - ia + ib;
                     double lk = 2*pdg[iab]*grp->qsum[ia]*grp->qsum[ib];
                     #if USE_PRIOR_FOR_GTS
@@ -836,6 +839,19 @@ static void mcall_call_genotypes(call_t *call, int nals_ori, smpl_grp_t *grp)
         else
             gts[1] = bcf_int32_vector_end;
 
+        // None of this group's selected alleles survives output trimming.
+        if ( !(grp->als & call->als_new) )
+        {
+            gts[0] = bcf_gt_missing;
+            gts[1] = ploidy==2 ? bcf_gt_missing : bcf_int32_vector_end;
+            gps[0] = -1;
+            continue;
+        }
+
+        // Preserve the existing reference fallback when weights are zero,
+        // but avoid normalizing a zero-sum GP vector.
+        if ( best_lk==0 ) gps[0] = -1;
+
         call->ac[ bcf_gt_allele(gts[0]) ]++;
         if ( gts[1]!=bcf_int32_vector_end ) call->ac[ bcf_gt_allele(gts[1]) ]++;
     }
@@ -850,7 +866,7 @@ static void mcall_call_genotypes(call_t *call, int nals_ori, smpl_grp_t *grp)
         if ( call->ploidy )
         {
             if ( call->ploidy[ismpl]==2 ) nmax = ngts_new;
-            else if ( call->ploidy[ismpl]==1 ) nmax = grp->nals;
+            else if ( call->ploidy[ismpl]==1 ) nmax = call->nals_new;
             else nmax = 0;
         }
         else nmax = ngts_new;
@@ -1495,7 +1511,7 @@ int mcall(call_t *call, bcf1_t *rec)
     // If available, take into account reference panel AFs
     if ( call->prior_AN && bcf_get_info_int32(call->hdr, rec, call->prior_AN ,&call->ac, &call->nac)==1 )
     {
-        int an = call->ac[0];   // number of alleles total, procede only if not zero; reuse call->ac
+        int an = call->ac[0];   // number of alleles total, proceed only if not zero; reuse call->ac
         if ( an > 0 && bcf_get_info_int32(call->hdr, rec, call->prior_AC ,&call->ac, &call->nac)==nals_ori-1 )    // number of ALT alleles
         {
             int ac0 = an;       // this will become the number of REFs
@@ -1555,17 +1571,21 @@ int mcall(call_t *call, bcf1_t *rec)
     int is_variant = call->als_new==1 ? 0 : 1;
     if ( call->flag & CALL_VARONLY && !is_variant ) return 0;
 
+    // Select ordinary alleles before deciding whether to keep the unseen allele.
+    if ( unseen>0 ) call->als_new &= ~(1U<<unseen);
     call->nals_new = 0;
     for (i=0; i<nals_ori; i++)
     {
-        if ( (call->flag&CALL_KEEP_UNSEEN) && i==unseen && call->nals_new==1 )
-        {
-            call->nals_new++;
-            call->als_new |= 1<<i;
-        }
         if ( i>0 && i==unseen ) continue;
-        if ( call->flag & CALL_KEEPALT ) call->als_new |= 1<<i;
-        if ( call->als_new & (1<<i) ) call->nals_new++;
+        if ( call->flag & CALL_KEEPALT ) call->als_new |= 1U<<i;
+        if ( call->als_new & (1U<<i) ) call->nals_new++;
+    }
+    if ( unseen>0
+        && (call->flag & CALL_KEEP_UNSEEN)
+        && (call->nals_new==1 || (call->flag & CALL_KEEP_UNSEEN_ALL)) )
+    {
+        call->als_new |= 1U<<unseen;
+        call->nals_new++;
     }
 
     init_allele_trimming_maps(call,nals_ori,call->als_new);
@@ -1656,8 +1676,9 @@ int mcall(call_t *call, bcf1_t *rec)
         int32_t dp[4]; dp[0] = call->anno16[0]; dp[1] = call->anno16[1]; dp[2] = call->anno16[2]; dp[3] = call->anno16[3];
         bcf_update_info_int32(call->hdr, rec, "DP4", dp, 4);
 
-        int32_t mq = (call->anno16[8]+call->anno16[10])/(call->anno16[0]+call->anno16[1]+call->anno16[2]+call->anno16[3]);
-        bcf_update_info_int32(call->hdr, rec, "MQ", &mq, 1);
+        float dp4_sum = call->anno16[0]+call->anno16[1]+call->anno16[2]+call->anno16[3];
+        float mq = dp4_sum > 0 ? (call->anno16[8]+call->anno16[10])/dp4_sum : 0;
+        bcf_update_info_float(call->hdr, rec, "MQ", &mq, 1);
 
         if ( call->output_tags & CALL_FMT_PV4 )
         {

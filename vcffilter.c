@@ -1,6 +1,6 @@
 /*  vcffilter.c -- Apply fixed-threshold filters.
 
-    Copyright (C) 2013-2023 Genome Research Ltd.
+    Copyright (C) 2013-2026 Genome Research Ltd.
 
     Author: Petr Danecek <pd3@sanger.ac.uk>
 
@@ -189,6 +189,7 @@ static void init_data(args_t *args)
     }
 
     if (args->record_cmd_line) bcf_hdr_append_version(args->hdr, args->argc, args->argv, "bcftools_filter");
+    else if ( bcf_hdr_sync(args->hdr) < 0 ) error("bcf_hdr_sync failed\n");
 
     if ( args->filter_str )
         args->filter = filter_init(args->hdr, args->filter_str);
@@ -310,7 +311,7 @@ static void buffered_filters(args_t *args, bcf1_t *line)
         if ( k_flush || !line )
         {
             // Select the best indel from the cluster of k_flush indels
-            int k = 0, max_ac = -1, imax_ac = -1, max_qual = -1, imax_qual = -1;
+            int k = 0, max_ac = -1, imax_ac = -1, imax_qual = -1; float max_qual = -1;
             for (i=-1; rbuf_next(&args->rbuf,&i) && k<k_flush; )
             {
                 k++;
@@ -394,7 +395,7 @@ static void set_genotypes(args_t *args, bcf1_t *line, int pass_site)
     else if ( pass_site ) return;
 
     int an = 0, has_an = bcf_get_info_int32(args->hdr, line, "AN", &args->tmp_ac, &args->ntmp_ac);
-    if ( has_an==1 ) an = args->tmp_ac[0];
+    if ( has_an==1 && args->tmp_ac[0]!=bcf_int32_missing ) an = args->tmp_ac[0];
     else has_an = 0;
 
     int has_ac = bcf_get_info_int32(args->hdr, line, "AC", &args->tmp_ac, &args->ntmp_ac);
@@ -420,14 +421,14 @@ static void set_genotypes(args_t *args, bcf1_t *line, int pass_site)
             if ( args->set_gts==SET_GTS_MISSING && !bcf_gt_is_missing(gts[j]) )
             {
                 int ial = bcf_gt_allele(gts[j]);
-                if ( has_ac && ial>0 && ial<=line->n_allele ) args->tmp_ac[ ial-1 ]--;
+                if ( has_ac && ial>0 && ial<line->n_allele && args->tmp_ac[ial-1]!=bcf_int32_missing ) args->tmp_ac[ ial-1 ]--;
                 an--;
             }
             else if ( args->set_gts==SET_GTS_REF )
             {
                 int ial = bcf_gt_allele(gts[j]);
                 if ( bcf_gt_is_missing(gts[j]) ) an++;
-                else if ( has_ac && ial>0 && ial<=line->n_allele ) args->tmp_ac[ ial-1 ]--;
+                else if ( has_ac && ial>0 && ial<line->n_allele && args->tmp_ac[ial-1]!=bcf_int32_missing ) args->tmp_ac[ ial-1 ]--;
             }
             gts[j] = new_gt;
         }
@@ -493,6 +494,7 @@ static void usage(args_t *args)
     fprintf(stderr, "    -T, --targets-file FILE        Similar to -R but streams rather than index-jumps\n");
     fprintf(stderr, "        --targets-overlap 0|1|2    Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0]\n");
     fprintf(stderr, "        --threads INT              Use multithreading with <int> worker threads [0]\n");
+    fprintf(stderr, "    -v, --verbosity INT            Verbosity level\n");
     fprintf(stderr, "    -W, --write-index[=FMT]        Automatically index the output files [off]\n");
     fprintf(stderr, "\n");
     exit(1);
@@ -537,11 +539,15 @@ int main_vcffilter(int argc, char *argv[])
         {"IndelGap",required_argument,NULL,'G'},
         {"no-version",no_argument,NULL,8},
         {"write-index",optional_argument,NULL,'W'},
+        {"verbosity",required_argument,NULL,'v'},
         {NULL,0,NULL,0}
     };
     char *tmp;
-    while ((c = getopt_long(argc, argv, "e:i:t:T:r:R:h?s:m:M:o:O:g:G:S:W::",loptions,NULL)) >= 0) {
+    while ((c = getopt_long(argc, argv, "e:i:t:T:r:R:h?s:m:M:o:O:g:G:S:W::v:",loptions,NULL)) >= 0) {
         switch (c) {
+            case 'v':
+                if ( apply_verbosity(optarg) < 0 ) error("Could not parse argument: --verbosity %s\n", optarg);
+                break;
             case 'g':
                 args->snp_gap = strtol(optarg,&tmp,10);
                 if ( *tmp && *tmp!=':' ) error("Could not parse argument: --SnpGap %s\n", optarg);
@@ -723,6 +729,7 @@ int main_vcffilter(int argc, char *argv[])
                 buffered_filters(args, line);
         }
     }
+    if ( args->files->errnum ) error("Error: %s\n", bcf_sr_strerror(args->files->errnum));
     buffered_filters(args, NULL);
     if ( args->write_index )
     {

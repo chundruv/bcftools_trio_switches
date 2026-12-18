@@ -1,6 +1,6 @@
 /*  bcftools.h -- utility function declarations.
 
-    Copyright (C) 2013-2024 Genome Research Ltd.
+    Copyright (C) 2013-2026 Genome Research Ltd.
 
     Author: Petr Danecek <pd3@sanger.ac.uk>
 
@@ -29,7 +29,17 @@ THE SOFTWARE.  */
 #include <htslib/hts_defs.h>
 #include <htslib/vcf.h>
 #include <htslib/synced_bcf_reader.h>
+#include <htslib/kfunc.h>
 #include <math.h>
+#include <ctype.h>
+#include <time.h>
+#include <stdint.h>
+#ifdef _WIN32
+  #include <process.h>
+  #define getpid _getpid
+#else
+  #include <unistd.h>
+#endif
 
 #define FT_TAB_TEXT 0       // custom tab-delimited text file
 #define FT_GZ 1
@@ -49,11 +59,12 @@ void error(const char *format, ...) HTS_NORETURN HTS_FORMAT(HTS_PRINTF_FMT, 1, 2
 //  newline will be added by the function.
 void error_errno(const char *format, ...) HTS_NORETURN HTS_FORMAT(HTS_PRINTF_FMT, 1, 2);
 
+//  Set hts_verbose and return 0, or return -1 if str is not a valid integer
+int apply_verbosity(const char *str);
+
 // For on the fly index creation with --write-index
-int init_index2(htsFile *fh, bcf_hdr_t *hdr, const char *fname,
-                char **idx_fname, int idx_fmt);
-int init_index(htsFile *fh, bcf_hdr_t *hdr, const char *fname,
-               char **idx_fname);
+int init_index2(htsFile *fh, bcf_hdr_t *hdr, const char *fname, char **idx_fname, int idx_fmt);
+int init_index(htsFile *fh, bcf_hdr_t *hdr, const char *fname, char **idx_fname);
 
 // Used to set args->write_index in CLI.
 // It will be true if set correctly.
@@ -67,6 +78,39 @@ void set_wmode(char dst[8], int file_type, const char *fname, int compression_le
 char *init_tmp_prefix(const char *prefix);
 int read_AF(bcf_sr_regions_t *tgt, bcf1_t *line, double *alt_freq);
 int parse_overlap_option(const char *arg);
+
+// Simple progress meter which prints the current position (CHR:POS) to stderr for the
+// first record and then at most once every `interval` seconds. The interval is the raw
+// command line string (optarg): NULL for the default of 60 seconds, "0" to print at
+// every record. Destroy with free()
+typedef struct _progress_t progress_t;
+progress_t *progress_init(const char *cmd, const char *interval);
+void progress_update(progress_t *prg, const char *chr, hts_pos_t pos);
+
+// make random seed which safe for parallelization
+static inline uint32_t make_seed(void)
+{
+    return (uint32_t)(time(NULL) ^ (getpid() << 16) ^ (uint32_t) clock());
+}
+
+// Default sort order: chr,pos,alleles
+int cmp_bcf_pos(const void *aptr, const void *bptr);
+int cmp_bcf_pos_ref_alt(const void *aptr, const void *bptr);
+
+static inline double qual2err(int qual)
+{
+    static int init = 0;
+    static double tbl[255];
+    if ( !init )
+    {
+        int i;
+        for (i=0; i<255; i++) tbl[i] = pow(10.0, -0.1*i);
+        init = 1;
+    }
+    if ( qual < 0 ) qual = 0;
+    if ( qual >= 255 ) qual = 254;
+    return tbl[qual];
+}
 
 static inline int iupac2bitmask(char iupac)
 {
@@ -116,6 +160,29 @@ static inline int iupac_consistent(char iupac, char nt)
     return iupac_mask[(int)iupac] & nt ? 1 : 0;
 }
 
+static inline unsigned char iupac2first(unsigned char c)
+{
+    static const unsigned char lut[256] =
+    {
+        ['A'] = 'A', ['a'] = 'a',
+        ['C'] = 'C', ['c'] = 'c',
+        ['G'] = 'G', ['g'] = 'g',
+        ['T'] = 'T', ['t'] = 't',
+        ['N'] = 'N', ['n'] = 'n',
+        ['R'] = 'A', ['r'] = 'a',
+        ['Y'] = 'C', ['y'] = 'c',
+        ['S'] = 'C', ['s'] = 'c',
+        ['W'] = 'A', ['w'] = 'a',
+        ['K'] = 'G', ['k'] = 'g',
+        ['M'] = 'A', ['m'] = 'a',
+        ['B'] = 'C', ['b'] = 'c',
+        ['D'] = 'A', ['d'] = 'a',
+        ['H'] = 'A', ['h'] = 'a',
+        ['V'] = 'A', ['v'] = 'a',
+    };
+    return lut[c];
+}
+
 static inline char nt_to_upper(char nt)
 {
     if ( nt < 97 ) return nt;
@@ -127,6 +194,23 @@ static inline double phred_score(double prob)
     if ( prob==0 ) return 99;
     prob = -4.3429*log(prob);
     return prob>99 ? 99 : prob;
+}
+
+static inline double calc_binom_two_sided(int na, int nb, double aprob)
+{
+    if ( !na && !nb ) return -1;
+    if ( na==nb ) return 1;
+
+    // kfunc.h implements kf_betai, which is the regularized beta function  P(X<=k/N;p) = I_{1-p}(N-k,k+1)
+
+    double prob = na > nb ? 2 * kf_betai(na, nb+1, aprob) : 2 * kf_betai(nb, na+1, aprob);
+
+    if ( prob > 1 ) prob = 1;   // this can happen, machine precision error, eg. kf_betai(1,0,0.5)
+    return prob;
+}
+static inline double calc_binom_one_sided(int na, int nb, double aprob, int ge)
+{
+    return ge ? kf_betai(na, nb + 1, aprob) : kf_betai(nb, na + 1, 1 - aprob);
 }
 
 static const uint64_t bcf_double_missing    = 0x7ff0000000000001;
@@ -156,9 +240,26 @@ static inline int get_unseen_allele(bcf1_t *line)
     {
         if ( !strcmp(line->d.allele[i],"<*>") ) return i;
         if ( !strcmp(line->d.allele[i],"<NON_REF>") ) return i;
-        if ( !strcmp(line->d.allele[i],"<X>") ) return i;
+        if ( !strcmp(line->d.allele[i],"<X>") ) return i;   // should not be really used anymore
+        if ( !strcmp(line->d.allele[i],"X") ) return i;     // should not be really used anymore
     }
     return 0;
 }
+
+// <ctype.h> wrappers, borrowed from htslib's textutils_internal.h
+// The <ctype.h> functions operate on ints such as are returned by fgetc(),
+// i.e., characters represented as unsigned-char-valued ints, or EOF.
+// To operate on plain chars (and to avoid warnings on some platforms),
+// technically one must cast to unsigned char everywhere (see CERT STR37-C)
+// or less painfully use these *_c() functions that operate on plain chars
+// (but not EOF, which must be considered separately where it is applicable).
+static inline int isalnum_c(char c) { return isalnum((unsigned char) c); }
+static inline int isalpha_c(char c) { return isalpha((unsigned char) c); }
+static inline int isdigit_c(char c) { return isdigit((unsigned char) c); }
+static inline int isprint_c(char c) { return isprint((unsigned char) c); }
+static inline int ispunct_c(char c) { return ispunct((unsigned char) c); }
+static inline int isspace_c(char c) { return isspace((unsigned char) c); }
+static inline char tolower_c(char c) { return tolower((unsigned char) c); }
+static inline char toupper_c(char c) { return toupper((unsigned char) c); }
 
 #endif
