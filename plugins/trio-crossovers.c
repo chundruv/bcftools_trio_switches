@@ -321,7 +321,8 @@ static void gmap_load(args_t *args, gmap_t *gmap, const char *chr)
     }
 
     int moff = 0, *off = NULL;
-    while ( hts_getline(fp, KS_SEP_LINE, &str) > 0 )
+    int ret;
+    while ( (ret = hts_getline(fp, KS_SEP_LINE, &str)) >= 0 )    // empty lines return 0
     {
         if ( str.s[0]=='#' ) continue;
         int ncols = ksplit_core(str.s,0,&moff,&off);
@@ -354,6 +355,7 @@ static void gmap_load(args_t *args, gmap_t *gmap, const char *chr)
         if ( gmap->n>1 && (gmap->pos[gmap->n-1] < gmap->pos[gmap->n-2] || gmap->cm[gmap->n-1] < gmap->cm[gmap->n-2]) )
             error("The genetic map is not sorted at %s:%s .. %s\n", chr,pos_str,gmap->fname);
     }
+    if ( ret < -1 ) error("Error reading the genetic map %s\n", gmap->fname);
     free(off);
     free(str.s);
     if ( hts_close(fp)!=0 ) error("[%s] Error: close failed .. %s\n", __func__,gmap->fname);
